@@ -119,7 +119,7 @@ Jarvis/
 ### 2. Instalação
 ```bash
 # Clone o repositório
-git clone [https://github.com/exppedito/Jarvis.git](https://github.com/exppedito/Jarvis.git)
+git clone https://github.com/exppedito/Jarvis.git
 cd Jarvis
 
 # Crie e ative o ambiente virtual
@@ -154,6 +154,9 @@ python -m src.main
 
 # Testar e comparar perfis vocais no terminal
 python -m src.voice.speaker --audition
+
+# Executar a suíte de testes automatizados
+python -m pytest
 ```
 
 ---
@@ -168,7 +171,11 @@ python -m src.voice.speaker --audition
 - [x] **Side-Task 02:** Monitoramento autônomo em segundo plano (picos, quedas e processos ofensores) e telemetria interna (*self-health*) do assistente.
 - [x] **Side-Task 03:** Otimização de latência (`thinking_budget=0`, janela deslizante de histórico, teto de tokens e telemetria de tempo de resposta).
 - [x] **Side-Task 04:** Calibração acústica provisória via FFmpeg (`TTS_TIMBRE=jarvis`) e CLI de audição comparativa (`--audition`).
-- [ ] **v2.0 (Próxima Evolução):** Síntese vocal customizada / clonagem de timbre brasileiro fiel do J.A.R.V.I.S. (via RVC ou Piper TTS local).
+- [x] **Pré-v2.0 (Higiene & Base de Testes):** Unificação de schemas de ferramentas, validação estrita de esquema URI e suíte automatizada (`pytest`).
+- [ ] **v2.0 — Pilar 1:** Permissões dinâmicas com consentimento temporário (*Timed Approval* via `sqlite3` + *denylist* fixa).
+- [ ] **v2.0 — Pilar 2:** Conectividade web em tempo real e tarefas online a custo zero (`src/tools/web_tools.py`).
+- [ ] **v2.0 — Pilar 3:** API desacoplada (`FastAPI`) + acesso remoto criptografado (`Tailscale` + `PWA`).
+- [ ] **v2.0 — Pilar 4:** Integração residencial (`Home Assistant` & `MQTT` em `src/tools/smart_home.py`).
 
 ---
 

@@ -19,3 +19,7 @@ temp_audio/
 
 # Logs locais
 logs/
+
+# Banco local de segurança e caches de testes (v2.0+)
+data/
+.pytest_cache/

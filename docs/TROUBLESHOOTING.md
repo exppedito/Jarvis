@@ -82,12 +82,3 @@ Registro cronológico dos incidentes técnicos encontrados durante o desenvolvim
 * **Por que aconteceu (Causa Raiz):** Durante a criação em lote dos arquivos da Side-Task 02 no terminal Git Bash, o bloco *heredoc* de `src/tools/monitor.py` foi descartado na colagem multi-linha, deixando `registry.py` apontando para um módulo inexistente no disco.
 * **Como foi sanado:** Reativamos o ambiente virtual (`source venv/Scripts/activate`), desabilitamos o *Bracketed Paste* (`bind 'set enable-bracketed-paste off'`), gravamos `src/tools/monitor.py` integralmente e validamos sua existência com `ls -lh`.
 * **Validação e Justificativa Técnica:** Nos testes em seguida, o J.A.R.V.I.S. iniciou uma coleta autônoma de 1 minuto (12 amostras a cada 5s) em *daemon thread*, respondeu perguntas em paralelo sem bloqueio e consolidou o relatório completo de picos, médias e processos ofensores.
-
----
-
-## Incidente 09 — Módulo Não Encontrado na Importação (`ModuleNotFoundError: No module named 'src.tools.monitor'`)
-
-* **O Problema:** Ao iniciar o assistente (`python -m src.main`) após atualizar `src/tools/registry.py`, a execução falhou imediatamente com `ModuleNotFoundError: No module named 'src.tools.monitor'`.
-* **Por que aconteceu (Causa Raiz):** Durante a criação em lote dos arquivos da Side-Task 02 no terminal Git Bash, o bloco *heredoc* de `src/tools/monitor.py` foi descartado na colagem multi-linha, deixando `registry.py` apontando para um módulo inexistente no disco.
-* **Como foi sanado:** Reativamos o ambiente virtual (`source venv/Scripts/activate`), desabilitamos o *Bracketed Paste* (`bind 'set enable-bracketed-paste off'`), gravamos `src/tools/monitor.py` integralmente e validamos sua existência com `ls -lh`.
-* **Validação e Justificativa Técnica:** Nos testes em seguida, o J.A.R.V.I.S. iniciou uma coleta autônoma de 1 minuto (12 amostras a cada 5s) em *daemon thread*, respondeu perguntas em paralelo sem bloqueio e consolidou o relatório completo de picos, médias e processos ofensores.

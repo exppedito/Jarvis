@@ -3,6 +3,10 @@ import shutil
 import subprocess
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
+from src.utils.logger import get_logger
+
+logger = get_logger("jarvis.tools.app_launcher")
 
 
 def _load_permissions() -> dict:
@@ -15,6 +19,12 @@ def _load_permissions() -> dict:
 
     with open(perm_path, "r", encoding="utf-8") as file:
         return json.load(file).get("allowed_apps", {})
+
+
+def _is_safe_http_url(url: str) -> bool:
+    """Valida se a URI utiliza explicitamente esquema http:// ou https:// com host válido."""
+    parsed = urlparse(url.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
 
 def list_allowed_applications() -> dict:
@@ -34,6 +44,7 @@ def open_application(app_name: str) -> dict:
     normalized = app_name.lower().strip().replace(" ", "_")
 
     if normalized not in allowed:
+        logger.warning("Acesso negado pela whitelist para '%s' (normalizado='%s').", app_name, normalized)
         permitted_list = [f"{k} ({v.get('description', k)})" for k, v in allowed.items()]
         return {
             "status": "denied",
@@ -49,12 +60,23 @@ def open_application(app_name: str) -> dict:
 
     try:
         if entry_type == "url":
+            if not _is_safe_http_url(target):
+                logger.warning("URL bloqueada por esquema inválido para '%s': %s", normalized, target)
+                return {
+                    "status": "denied",
+                    "requested_app": app_name,
+                    "app": normalized,
+                    "reason": "URL bloqueada pela política de segurança: apenas esquemas http:// e https:// são permitidos.",
+                }
             webbrowser.open(target)
+            logger.info("URL autorizada aberta: %s -> %s", normalized, target)
             return {"status": "launched", "app": normalized, "target": target}
 
         resolved_bin = shutil.which(target) or target
         subprocess.Popen([resolved_bin], shell=False)
+        logger.info("Aplicativo autorizado iniciado: %s -> %s", normalized, resolved_bin)
         return {"status": "launched", "app": normalized, "target": resolved_bin}
 
     except Exception as e:
+        logger.error("Erro ao abrir '%s': %s", normalized, e)
         return {"status": "error", "app": normalized, "details": str(e)}

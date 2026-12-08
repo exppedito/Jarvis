@@ -5,6 +5,19 @@ from src.tools.monitor import stop_background_monitor
 from src.voice.listener import JarvisListener
 from src.voice.speaker import JarvisSpeaker
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+
+def _drain_keyboard_buffer() -> None:
+    """Descarta teclas residuais no buffer do console Windows antes de ler a próxima entrada."""
+    if msvcrt is None or not sys.stdin or not sys.stdin.isatty():
+        return
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
 
 def main():
     load_dotenv()
@@ -42,10 +55,12 @@ def main():
 
     try:
         while True:
+            _drain_keyboard_buffer()
             if voice_enabled:
                 raw_input = input("Você [ENTER p/ falar ou digite]: ").strip()
                 if raw_input == "":
                     user_text = listener.listen_push_to_talk()
+                    _drain_keyboard_buffer()
                     if not user_text:
                         print("  [SISTEMA]: Nenhuma fala detectada.\n")
                         continue
