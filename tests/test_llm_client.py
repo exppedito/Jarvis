@@ -234,3 +234,40 @@ def test_gemini_per_day_cooldown_routes_directly_to_groq(monkeypatch):
     assert first_reply == "groq:turno 1"
     assert second_reply == "groq:turno 2"
     assert gemini_calls["count"] == 1
+
+
+def test_gemini_transient_503_cooldown_expires_and_recovers(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_valid_test_key")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_valid_test_key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    from src.brain.llm_client import JarvisBrain
+
+    brain = JarvisBrain()
+    state = {"fail": True}
+
+    def maybe_fail_gemini(text: str) -> str:
+        if state["fail"]:
+            raise RuntimeError("503 UNAVAILABLE overloaded")
+        return f"gemini_ok:{text}"
+
+    monkeypatch.setattr(brain, "_think_gemini", maybe_fail_gemini)
+    monkeypatch.setattr(brain, "_think_groq", lambda text: f"groq_fallback:{text}")
+
+    # 1º turno falha com 503 -> ativa cooldown de 30s e cai para Groq
+    assert brain.think("oi") == "groq_fallback:oi"
+    assert brain.gemini_cooldown_until > 0
+
+    # Simula expiração do cooldown de 30s e volta a usar Gemini
+    state["fail"] = False
+    brain.gemini_cooldown_until = 0.0
+    assert brain.think("voltou?") == "gemini_ok:voltou?"
+
+
+def test_format_clean_error_handles_tool_use_failed():
+    from src.brain.llm_client import JarvisBrain
+
+    msg = JarvisBrain._format_clean_error(RuntimeError("Error code: 400 - tool_use_failed"))
+    assert "formatar o comando" in msg
+    assert "Traceback" not in msg
