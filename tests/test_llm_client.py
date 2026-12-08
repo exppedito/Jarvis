@@ -185,3 +185,52 @@ def test_format_clean_error_hides_raw_trace(exc_msg, expected_snippet):
     msg = JarvisBrain._format_clean_error(RuntimeError(exc_msg))
     assert expected_snippet in msg
     assert "*" not in msg and "`" not in msg
+
+
+def test_call_with_retry_recovers_from_tool_use_failed(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_valid_test_key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    from src.brain.llm_client import JarvisBrain
+
+    brain = JarvisBrain()
+    calls = {"count": 0}
+
+    def flaky_tool_call():
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("Error code: 400 - {'error': {'code': 'tool_use_failed'}}")
+        return "ok_recovered"
+
+    result = brain._call_with_retry(flaky_tool_call)
+
+    assert result == "ok_recovered"
+    assert calls["count"] == 2
+
+
+def test_gemini_per_day_cooldown_routes_directly_to_groq(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_valid_test_key")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_valid_test_key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    from src.brain.llm_client import JarvisBrain
+
+    brain = JarvisBrain()
+    gemini_calls = {"count": 0}
+
+    def fail_per_day(_user_input: str) -> str:
+        gemini_calls["count"] += 1
+        raise RuntimeError("429 RESOURCE_EXHAUSTED PerDay quota exceeded")
+
+    monkeypatch.setattr(brain, "_think_gemini", fail_per_day)
+    monkeypatch.setattr(brain, "_think_groq", lambda text: f"groq:{text}")
+
+    first_reply = brain.think("turno 1")
+    second_reply = brain.think("turno 2")
+
+    assert first_reply == "groq:turno 1"
+    assert second_reply == "groq:turno 2"
+    assert gemini_calls["count"] == 1

@@ -33,6 +33,7 @@ class JarvisBrain:
         self.gemini_client = None
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
         self.gemini_history: list[types.Content] = []
+        self.gemini_cooldown_until: float = 0.0
         self.groq_client = None
         self.groq_model = ""
         self.groq_history: list[dict] = []
@@ -56,12 +57,12 @@ class JarvisBrain:
             ]
 
             preferred_prefixes = (
+                "llama-3.3",
                 "meta-llama/llama-4",
                 "llama-4",
-                "qwen/",
-                "openai/gpt-oss",
-                "llama-3.3",
                 "llama-3.1",
+                "openai/gpt-oss",
+                "qwen/",
             )
             for prefix in preferred_prefixes:
                 for model_id in chat_models:
@@ -131,7 +132,7 @@ class JarvisBrain:
             cut_idx += 1
 
     def _call_with_retry(self, func, max_retries: int = 3):
-        """Executa chamadas à API com backoff para falhas transitórias (ignora retry em cota diária esgotada)."""
+        """Executa chamadas à API com backoff para falhas transitórias e tool_use_failed."""
         delay = 1.5
         for attempt in range(1, max_retries + 1):
             try:
@@ -140,9 +141,26 @@ class JarvisBrain:
                 err_str = str(e)
                 if "PerDay" in err_str:
                     raise
-                is_transient = any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+
+                if "tool_use_failed" in err_str and attempt < max_retries:
+                    logger.warning(
+                        "Groq gerou tool_call malformada (tentativa %d/%d). Reexecutando...",
+                        attempt,
+                        max_retries,
+                    )
+                    time.sleep(0.35)
+                    continue
+
+                is_transient = any(
+                    code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
+                )
                 if is_transient and attempt < max_retries:
-                    logger.warning("Falha transitória na tentativa %d/%d. Nova tentativa em %.1fs.", attempt, max_retries, delay)
+                    logger.warning(
+                        "Falha transitória na tentativa %d/%d. Nova tentativa em %.1fs.",
+                        attempt,
+                        max_retries,
+                        delay,
+                    )
                     time.sleep(delay)
                     delay *= 2
                     continue
@@ -160,6 +178,9 @@ class JarvisBrain:
 
         if "503" in err_str or "UNAVAILABLE" in err_str:
             return "Senhor, os servidores neurais estão sobrecarregados no momento. Tente novamente em alguns segundos."
+
+        if "tool_use_failed" in err_str:
+            return "Senhor, o modelo secundário falhou ao formatar o comando da ferramenta. Tente reformular a solicitação."
 
         if any(code in err_str for code in ("401", "403", "API_KEY_INVALID", "invalid_api_key", "authentication")):
             return "Senhor, a chave de autenticação da API foi recusada. Verifique suas credenciais no arquivo de ambiente."
@@ -325,6 +346,14 @@ class JarvisBrain:
         start_time = time.perf_counter()
         try:
             if self.provider == "gemini":
+                if self.groq_client and time.monotonic() < self.gemini_cooldown_until:
+                    fallback_start = time.perf_counter()
+                    reply = self._think_groq(user_input)
+                    latency_ms = (time.perf_counter() - fallback_start) * 1000
+                    record_llm_call("groq", self.groq_model, latency_ms, used_fallback=True, failed=False)
+                    print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
+                    return reply
+
                 try:
                     reply = self._think_gemini(user_input)
                     latency_ms = (time.perf_counter() - start_time) * 1000
@@ -332,10 +361,13 @@ class JarvisBrain:
                     print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GEMINI / {self.gemini_model})")
                     return reply
                 except Exception as e:
+                    err_str = str(e)
                     should_fallback = any(
-                        code in str(e) for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+                        code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
                     )
                     if should_fallback and self.groq_client:
+                        cooldown_sec = 3600.0 if "PerDay" in err_str else 30.0
+                        self.gemini_cooldown_until = time.monotonic() + cooldown_sec
                         logger.warning("Failover acionado (Gemini -> Groq/%s): %s", self.groq_model, e)
                         print(f"  [SISTEMA -> FALLBACK]: Alternando para Groq ({self.groq_model})...")
                         fallback_start = time.perf_counter()

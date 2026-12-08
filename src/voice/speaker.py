@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import edge_tts
 import pygame
 from dotenv import load_dotenv
@@ -55,18 +56,54 @@ class JarvisSpeaker:
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned
 
-    async def _synthesize_bytes(self, text: str) -> bytes:
+    async def _synthesize_bytes(
+        self,
+        text: str,
+        rate: str | None = None,
+        pitch: str | None = None,
+    ) -> bytes:
         communicate = edge_tts.Communicate(
             text=text,
             voice=self.voice,
-            rate=self.rate,
-            pitch=self.pitch,
+            rate=rate or self.rate,
+            pitch=pitch or self.pitch,
         )
         chunks: list[bytes] = []
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 chunks.append(chunk["data"])
         return b"".join(chunks)
+
+    def _synthesize_with_resilience(self, text: str) -> bytes:
+        """Tenta sintetizar com prosódia calibrada e aplica retry/fallback neutro se o Edge-TTS oscilar."""
+        attempts = [
+            (self.rate, self.pitch),
+            (self.rate, self.pitch),
+            ("+0%", "+0Hz"),
+        ]
+        last_err: Exception | None = None
+
+        for idx, (attempt_rate, attempt_pitch) in enumerate(attempts, start=1):
+            try:
+                audio = asyncio.run(
+                    self._synthesize_bytes(text, rate=attempt_rate, pitch=attempt_pitch)
+                )
+                if audio:
+                    return audio
+            except Exception as err:
+                last_err = err
+                if idx < len(attempts):
+                    logger.warning(
+                        "Oscilação Edge-TTS na tentativa %d/%d (%s). Tentando novamente...",
+                        idx,
+                        len(attempts),
+                        err,
+                    )
+                    time.sleep(0.25)
+
+        if last_err is not None:
+            raise last_err
+        return b""
 
     def _apply_jarvis_timbre(self, audio_bytes: bytes) -> bytes:
         """Aplica equalização barítono e micro-ressonância acústica via FFmpeg em memória."""
@@ -130,7 +167,7 @@ class JarvisSpeaker:
             return
 
         try:
-            raw_bytes = asyncio.run(self._synthesize_bytes(clean_text))
+            raw_bytes = self._synthesize_with_resilience(clean_text)
             final_bytes = self._apply_jarvis_timbre(raw_bytes)
             if final_bytes:
                 self._play_mp3_bytes(final_bytes)
@@ -191,12 +228,6 @@ def run_audition() -> None:
             pygame.time.wait(700)
     finally:
         speaker.close()
-
-    print("\nAudição concluída! Para personalizar no .env, ajuste:")
-    print("  TTS_VOICE=pt-BR-AntonioNeural")
-    print("  TTS_RATE=-8%")
-    print("  TTS_PITCH=-13Hz")
-    print("  TTS_TIMBRE=jarvis   # ou 'clean'")
 
 
 if __name__ == "__main__":
