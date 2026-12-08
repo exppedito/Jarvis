@@ -67,7 +67,8 @@ Construir um assistente de voz e texto fluido, dotado de personalidade própria 
 Para mitigar riscos de execução indevida por alucinação do modelo, o assistente opera sob o princípio do **menor privilégio**:
 1. O LLM recebe apenas as assinaturas das ferramentas registradas em `src/tools/registry.py`.
 2. Quando o usuário solicita uma ação (ex: *"Abrir a calculadora"* ou *"Abrir o editor de registros"*), o modelo retorna apenas uma intenção estruturada em JSON.
-3. O módulo `app_launcher.py` valida se o alvo existe dentro do arquivo `config/permissions.json` e invoca o binário resolvido sem interpretador de shell (`shell=False`). Caso o alvo não esteja autorizado, a execução é bloqueada e o assistente informa os itens permitidos.
+3. O módulo `app_launcher.py` valida se o alvo existe dentro de `config/permissions.json` e invoca o binário resolvido sem interpretador de shell (`shell=False`).
+4. Para executáveis fora da whitelist estática, uma *denylist* fixa bloqueia shells e binários críticos do sistema; aplicativos comuns liberam fluxo de **Timed Approval** persistido em `sqlite3` (`data/jarvis_security.db`) com TTL configurável (`TIMED_APPROVAL_TTL_MINUTES`), exigindo sempre confirmação explícita do usuário fora do controle do LLM.
 
 ---
 
@@ -103,7 +104,8 @@ Jarvis/
         ├── registry.py      # Definição e despacho seguro das ferramentas expostas ao LLM
         ├── system_info.py   # Leitura instantânea de telemetria de hardware (CPU, RAM, Disco)
         ├── monitor.py       # Daemon de monitoramento contínuo em background e self-health
-        └── app_launcher.py  # Executor controlado por whitelist (shell=False)
+        ├── security_store.py # Persistência SQLite de permissões temporárias (Timed Approval)
+        └── app_launcher.py  # Executor controlado por whitelist, denylist fixa e Timed Approval (shell=False)
 ```
 
 ---
@@ -145,6 +147,7 @@ TTS_RATE=-8%
 TTS_PITCH=-13Hz
 TTS_TIMBRE=jarvis
 WHISPER_MODEL=base
+TIMED_APPROVAL_TTL_MINUTES=30
 ```
 
 ### 4. Execução
@@ -172,7 +175,7 @@ python -m pytest
 - [x] **Side-Task 03:** Otimização de latência (`thinking_budget=0`, janela deslizante de histórico, teto de tokens e telemetria de tempo de resposta).
 - [x] **Side-Task 04:** Calibração acústica provisória via FFmpeg (`TTS_TIMBRE=jarvis`) e CLI de audição comparativa (`--audition`).
 - [x] **Pré-v2.0 (Higiene & Base de Testes):** Unificação de schemas de ferramentas, validação estrita de esquema URI e suíte automatizada (`pytest`).
-- [ ] **v2.0 — Pilar 1:** Permissões dinâmicas com consentimento temporário (*Timed Approval* via `sqlite3` + *denylist* fixa).
+- [x] **v2.0 — Pilar 1:** Permissões dinâmicas com consentimento temporário (*Timed Approval* via `sqlite3` + *denylist* fixa).
 - [ ] **v2.0 — Pilar 2:** Conectividade web em tempo real e tarefas online a custo zero (`src/tools/web_tools.py`).
 - [ ] **v2.0 — Pilar 3:** API desacoplada (`FastAPI`) + acesso remoto criptografado (`Tailscale` + `PWA`).
 - [ ] **v2.0 — Pilar 4:** Integração residencial (`Home Assistant` & `MQTT` em `src/tools/smart_home.py`).

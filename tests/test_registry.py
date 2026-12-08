@@ -44,10 +44,21 @@ def test_zero_arg_tools_have_empty_properties_and_required():
         }
 
 
+def test_no_llm_self_approval_tool_exists():
+    for func in AVAILABLE_TOOLS:
+        name = func.__name__.lower()
+        assert "approve" not in name
+        assert "grant" not in name
+
+
 def test_parameterized_tool_schemas():
     open_app = build_tool_schema(TOOL_EXECUTORS["open_application"])
     assert open_app["function"]["parameters"]["properties"]["app_name"]["type"] == "string"
     assert open_app["function"]["parameters"]["required"] == ["app_name"]
+
+    revoke_perm = build_tool_schema(TOOL_EXECUTORS["revoke_temporary_permission"])
+    assert revoke_perm["function"]["parameters"]["properties"]["app_name"]["type"] == "string"
+    assert revoke_perm["function"]["parameters"]["required"] == ["app_name"]
 
     monitor = build_tool_schema(TOOL_EXECUTORS["start_background_monitor"])
     props = monitor["function"]["parameters"]["properties"]

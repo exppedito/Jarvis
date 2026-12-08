@@ -1,7 +1,18 @@
 import subprocess
 import webbrowser
+from datetime import datetime, timedelta, timezone
 import pytest
 from src.tools import app_launcher
+from src.tools.security_store import SecurityStore
+
+
+@pytest.fixture(autouse=True)
+def isolated_security_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("SECURITY_DB_PATH", str(tmp_path / "jarvis_security.db"))
+    monkeypatch.setenv("TIMED_APPROVAL_TTL_MINUTES", "30")
+    app_launcher.set_approval_handler(None)
+    yield
+    app_launcher.set_approval_handler(None)
 
 
 def test_list_allowed_applications():
@@ -9,13 +20,23 @@ def test_list_allowed_applications():
     assert result["status"] == "ok"
     assert "calculadora" in result["allowed_applications"]
     assert "github" in result["allowed_applications"]
+    assert result["temporary_permissions"] == []
 
 
-def test_open_application_denies_unlisted_apps():
-    for blocked in ("regedit", "cmd", "powershell", "bash"):
-        res = app_launcher.open_application(blocked)
-        assert res["status"] == "denied"
-        assert "permitted_applications" in res
+@pytest.mark.parametrize("blocked", ["regedit", "cmd", "powershell", "bash", "python", "wscript"])
+def test_open_application_blocks_denylist_even_with_approval_handler(blocked):
+    prompted = []
+    app_launcher.set_approval_handler(lambda req: prompted.append(req) or True)
+
+    res = app_launcher.open_application(blocked)
+    assert res["status"] == "denied_by_policy"
+    assert prompted == []
+
+
+@pytest.mark.parametrize("unsafe_name", ["", "cmd /c dir", "app;calc", "../notepad", "C:\\Windows\\notepad.exe"])
+def test_open_application_rejects_invalid_identifiers(unsafe_name):
+    res = app_launcher.open_application(unsafe_name)
+    assert res["status"] == "denied"
 
 
 def test_open_application_normalizes_and_uses_shell_false(monkeypatch):
@@ -30,6 +51,7 @@ def test_open_application_normalizes_and_uses_shell_false(monkeypatch):
     res = app_launcher.open_application("Bloco de Notas")
     assert res["status"] == "launched"
     assert res["app"] == "bloco_de_notas"
+    assert res["permission_source"] == "static_whitelist"
     assert len(calls) == 1
     cmd, kwargs = calls[0]
     assert cmd == ["C:/Windows/System32/notepad.exe"]
@@ -67,3 +89,96 @@ def test_open_application_allows_https_url(monkeypatch):
     res = app_launcher.open_application("github")
     assert res["status"] == "launched"
     assert opened == ["https://github.com/exppedito"]
+
+
+def test_timed_approval_fails_closed_without_handler(monkeypatch, tmp_path):
+    fake_exe = tmp_path / "mspaint.exe"
+    fake_exe.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(app_launcher, "_resolve_safe_executable", lambda name: str(fake_exe))
+
+    res = app_launcher.open_application("paint")
+    assert res["status"] == "approval_required"
+    assert res["resolved_path"] == str(fake_exe)
+
+
+def test_timed_approval_user_denial_does_not_persist_or_launch(monkeypatch, tmp_path):
+    fake_exe = tmp_path / "mspaint.exe"
+    fake_exe.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(app_launcher, "_resolve_safe_executable", lambda name: str(fake_exe))
+
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: calls.append(cmd))
+    app_launcher.set_approval_handler(lambda req: False)
+
+    res = app_launcher.open_application("paint")
+    assert res["status"] == "denied_by_user"
+    assert calls == []
+    assert SecurityStore().list_active_approvals() == []
+
+
+def test_timed_approval_grant_reuse_expiry_and_revoke(monkeypatch, tmp_path):
+    fake_exe = tmp_path / "mspaint.exe"
+    fake_exe.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(app_launcher, "_resolve_safe_executable", lambda name: str(fake_exe))
+
+    popen_calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: popen_calls.append((cmd, kw)))
+
+    prompts = []
+    app_launcher.set_approval_handler(lambda req: prompts.append(req) or True)
+
+    # 1ª vez: solicita confirmação e grava no sqlite3
+    first = app_launcher.open_application("paint")
+    assert first["status"] == "launched"
+    assert first["permission_source"] == "timed_approval"
+    assert first["granted_just_now"] is True
+    assert len(prompts) == 1
+    assert prompts[0]["status_reason"] == "not_found"
+    assert popen_calls[0][1].get("shell") is False
+
+    # 2ª vez dentro do TTL: reutiliza sem perguntar novamente
+    second = app_launcher.open_application("paint")
+    assert second["status"] == "launched"
+    assert second["permission_source"] == "timed_approval"
+    assert "granted_just_now" not in second
+    assert len(prompts) == 1
+
+    # Listagem inclui permissão temporária ativa
+    listed = app_launcher.list_allowed_applications()
+    assert len(listed["temporary_permissions"]) == 1
+    assert listed["temporary_permissions"][0]["app_name"] == "paint"
+
+    # Simula expiração no banco -> volta a solicitar confirmação
+    store = SecurityStore()
+    past = datetime.now(timezone.utc) - timedelta(minutes=5)
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE timed_approvals SET expires_at = ? WHERE app_name = ?",
+            (past.isoformat(), "paint"),
+        )
+        conn.commit()
+
+    third = app_launcher.open_application("paint")
+    assert third["status"] == "launched"
+    assert len(prompts) == 2
+    assert prompts[1]["status_reason"] == "expired"
+
+    # Revogação explícita remove a permissão ativa
+    revoked = app_launcher.revoke_temporary_permission("paint")
+    assert revoked["status"] == "revoked"
+    assert SecurityStore().list_active_approvals() == []
+
+
+def test_resolve_safe_executable_rejects_scripts_and_denylisted_binaries(monkeypatch, tmp_path):
+    bat_file = tmp_path / "custom.bat"
+    bat_file.write_text("@echo off", encoding="utf-8")
+    monkeypatch.setattr(app_launcher.shutil, "which", lambda exe: str(bat_file))
+    monkeypatch.setattr(app_launcher, "_lookup_windows_app_path", lambda exe: None)
+    monkeypatch.setattr(app_launcher, "_lookup_common_install_dirs", lambda exe: None)
+    assert app_launcher._resolve_safe_executable("custom") is None
+
+    cmd_exe = tmp_path / "cmd.exe"
+    cmd_exe.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(app_launcher.shutil, "which", lambda exe: str(cmd_exe))
+    assert app_launcher._resolve_safe_executable("apelido_qualquer") is None
+

@@ -3,7 +3,11 @@ import re
 import types
 from typing import Any, Callable, Union, get_args, get_origin
 from src.tools.system_info import get_system_telemetry
-from src.tools.app_launcher import open_application, list_allowed_applications
+from src.tools.app_launcher import (
+    open_application,
+    list_allowed_applications,
+    revoke_temporary_permission,
+)
 from src.tools.monitor import (
     start_background_monitor,
     get_monitoring_report,
@@ -15,6 +19,7 @@ AVAILABLE_TOOLS: list[Callable[..., dict]] = [
     get_system_telemetry,
     open_application,
     list_allowed_applications,
+    revoke_temporary_permission,
     start_background_monitor,
     get_monitoring_report,
     get_jarvis_health,
