@@ -59,3 +59,14 @@ def test_security_store_list_and_revoke(tmp_path):
     assert store.revoke_approval("app_ativo") is True
     assert store.revoke_approval("app_ativo") is False
     assert store.list_active_approvals(now=t0 + timedelta(minutes=10)) == []
+
+
+def test_security_store_supports_uwp_targets(tmp_path):
+    store = SecurityStore(db_path=tmp_path / "jarvis_security.db")
+    t0 = datetime(2026, 12, 8, 19, 30, tzinfo=timezone.utc)
+    uwp_target = "uwp:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+
+    store.grant_approval("whatsapp", uwp_target, ttl_minutes=30, now=t0)
+    assert store.check_approval("whatsapp", uwp_target, now=t0 + timedelta(minutes=5)).state == "active"
+    assert store.check_approval("whatsapp", "uwp:Outro.Pacote_123!App", now=t0 + timedelta(minutes=5)).state == "path_mismatch"
+

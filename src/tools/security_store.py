@@ -118,9 +118,14 @@ class SecurityStore:
             expires_at=row[3],
         )
 
-        if os.path.normcase(os.path.normpath(record.resolved_path)) != os.path.normcase(
-            os.path.normpath(resolved_path)
-        ):
+        if record.resolved_path.startswith("uwp:") or resolved_path.startswith("uwp:"):
+            same_target = record.resolved_path.lower() == resolved_path.lower()
+        else:
+            same_target = os.path.normcase(os.path.normpath(record.resolved_path)) == os.path.normcase(
+                os.path.normpath(resolved_path)
+            )
+
+        if not same_target:
             return ApprovalCheckResult(state="path_mismatch", record=record)
 
         expires_dt = _parse_iso_utc(record.expires_at)

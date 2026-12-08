@@ -182,3 +182,97 @@ def test_resolve_safe_executable_rejects_scripts_and_denylisted_binaries(monkeyp
     monkeypatch.setattr(app_launcher.shutil, "which", lambda exe: str(cmd_exe))
     assert app_launcher._resolve_safe_executable("apelido_qualquer") is None
 
+
+def test_resolve_uwp_app_discovers_whatsapp_and_blocks_denylisted_store_pkgs(monkeypatch):
+    fake_registry = {
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages": (
+            [
+                "5319275A.WhatsAppDesktop_2.2645.101.0_x64__cv1g1gvanyjgm",
+                "CanonicalGroupLimited.Ubuntu_2404.1.0_x64__79rhkp1fndgsc",
+                "Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy",
+            ],
+            {},
+        ),
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\5319275A.WhatsAppDesktop_2.2645.101.0_x64__cv1g1gvanyjgm": (
+            ["App"],
+            {"DisplayName": "WhatsApp"},
+        ),
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\CanonicalGroupLimited.Ubuntu_2404.1.0_x64__79rhkp1fndgsc": (
+            ["ubuntu"],
+            {"DisplayName": "Ubuntu"},
+        ),
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy": (
+            ["Applications"],
+            {"DisplayName": "CloudExperienceHost"},
+        ),
+    }
+
+    class FakeKey:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeWinreg:
+        HKEY_CURRENT_USER = "HKCU"
+
+        @staticmethod
+        def OpenKey(hive, subkey):
+            if subkey not in fake_registry:
+                raise OSError("not found")
+            return FakeKey(subkey)
+
+        @staticmethod
+        def QueryInfoKey(key):
+            subkeys, _ = fake_registry[key.path]
+            return (len(subkeys), 0, 0)
+
+        @staticmethod
+        def EnumKey(key, index):
+            subkeys, _ = fake_registry[key.path]
+            return subkeys[index]
+
+        @staticmethod
+        def QueryValueEx(key, name):
+            _, values = fake_registry[key.path]
+            if name not in values:
+                raise FileNotFoundError(name)
+            return (values[name], 1)
+
+    monkeypatch.setattr(app_launcher, "winreg", FakeWinreg)
+    assert app_launcher._resolve_uwp_app("whatsapp") == "uwp:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+    assert app_launcher._resolve_uwp_app("ubuntu") is None
+    assert app_launcher._resolve_uwp_app("app") is None
+    assert app_launcher._resolve_uwp_app("cloudexperiencehost") is None
+
+
+def test_open_application_launches_uwp_via_explorer_with_shell_false(monkeypatch):
+    monkeypatch.setattr(
+        app_launcher,
+        "_resolve_safe_executable",
+        lambda name: "uwp:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+    )
+    monkeypatch.setattr(app_launcher.shutil, "which", lambda exe: r"C:\Windows\explorer.exe")
+
+    popen_calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: popen_calls.append((cmd, kw)))
+    app_launcher.set_approval_handler(lambda req: True)
+
+    res = app_launcher.open_application("whatsapp")
+    assert res["status"] == "launched"
+    assert res["target"] == "uwp:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+    assert popen_calls == [
+        (
+            [r"C:\Windows\explorer.exe", r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"],
+            {"shell": False},
+        )
+    ]
+
+    with pytest.raises(ValueError, match="AUMID inválido"):
+        app_launcher._launch_resolved_target("uwp:bad;id!App")
+
+

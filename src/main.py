@@ -33,7 +33,7 @@ def _make_cli_approval_handler(speaker: JarvisSpeaker | None = None):
         print("\n" + "=" * 56)
         print(f"  [SEGURANÇA -> {reason_label.upper()}]")
         print(f"  Aplicativo : {request['app']}")
-        print(f"  Executável : {request['resolved_path']}")
+        print(f"  Alvo       : {request['resolved_path']}")
         print(f"  Validade   : {request['ttl_minutes']} minuto(s)")
         print("=" * 56)
 

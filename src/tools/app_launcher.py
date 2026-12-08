@@ -33,6 +33,7 @@ CRITICAL_SYSTEM_DENYLIST: frozenset[str] = frozenset(
         "conhost",
         "wt",
         "windowsterminal",
+        "windows_terminal",
         "terminal",
         "terminal_administrativo",
         "prompt_de_comando",
@@ -104,6 +105,15 @@ CRITICAL_SYSTEM_DENYLIST: frozenset[str] = frozenset(
         "node",
         "npm",
         "npx",
+        "winget",
+        "desktopappinstaller",
+        "appinstaller",
+        "ubuntu",
+        "debian",
+        "kali",
+        "alpine",
+        "opensuse",
+        "fedora",
     }
 )
 
@@ -129,6 +139,13 @@ COMMON_APP_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 _FORBIDDEN_NAME_CHARS = re.compile(r'[\\/:*?"<>|&;$`()\n\r\t{}]')
+_AUMID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_]*![A-Za-z0-9][A-Za-z0-9.\-_]*$")
+_UWP_IGNORED_SUBKEYS: frozenset[str] = frozenset({"Applications", "ProtocolShim", "Capabilities", "SystemData"})
+_GENERIC_APP_TOKENS: frozenset[str] = frozenset({"app", "apps", "desktop", "music", "portal", "client", "host", "overlay", "plugin"})
+_UWP_FRIENDLY_ALIASES: dict[str, str] = {
+    "fotos": "photos",
+    "loja": "microsoft_store",
+}
 _APPROVAL_HANDLER: Callable[[dict], bool] | None = None
 
 
@@ -241,8 +258,105 @@ def _lookup_common_install_dirs(exe_name: str) -> str | None:
     return None
 
 
+def _build_uwp_tokens(pkg_name: str, display_name: str, app_id: str) -> set[str]:
+    """Extrai identificadores normalizados seguros para correspondência de apps Microsoft Store."""
+    tokens: set[str] = set()
+
+    if display_name and not display_name.startswith(("ms-resource:", "@{")):
+        norm_disp = re.sub(r"\s+", "_", display_name.strip().lower())
+        if norm_disp and norm_disp not in _GENERIC_APP_TOKENS:
+            tokens.add(norm_disp)
+
+    short_pkg = pkg_name.split(".")[-1].lower()
+    if short_pkg and short_pkg not in _GENERIC_APP_TOKENS:
+        tokens.add(short_pkg)
+        for suffix in ("desktop", "music", "app"):
+            if short_pkg.endswith(suffix) and len(short_pkg) - len(suffix) >= 4:
+                trimmed = short_pkg[: -len(suffix)]
+                if trimmed not in _GENERIC_APP_TOKENS:
+                    tokens.add(trimmed)
+
+    norm_app_id = app_id.strip().lower()
+    if norm_app_id and norm_app_id not in _GENERIC_APP_TOKENS:
+        tokens.add(norm_app_id)
+
+    return tokens
+
+
+def _is_uwp_denylisted(normalized_name: str, pkg_name: str, display_name: str, app_id: str) -> bool:
+    """Garante que pacotes Store de terminal, shell ou gerenciadores críticos continuem bloqueados."""
+    if _is_denylisted(normalized_name):
+        return True
+
+    raw_parts = [pkg_name, display_name, app_id] + pkg_name.split(".")
+    for part in raw_parts:
+        cleaned = re.sub(r"\s+", "_", part.strip().lower())
+        if cleaned and _is_denylisted(cleaned):
+            return True
+    return False
+
+
+def _resolve_uwp_app(normalized_name: str) -> str | None:
+    """Resolve aplicativos Microsoft Store/MSIX via Registro AppModel do Windows (somente leitura)."""
+    lookup_name = _UWP_FRIENDLY_ALIASES.get(normalized_name, normalized_name)
+    if winreg is None or len(lookup_name) < 3 or lookup_name in _GENERIC_APP_TOKENS:
+        return None
+
+    root_key = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root_key) as root_handle:
+            pkg_count = winreg.QueryInfoKey(root_handle)[0]
+            for idx in range(pkg_count):
+                pkg_full_name = winreg.EnumKey(root_handle, idx)
+                parts = pkg_full_name.split("_")
+                if len(parts) < 5:
+                    continue
+
+                pkg_name = parts[0]
+                publisher_id = parts[-1]
+                family_name = f"{pkg_name}_{publisher_id}"
+
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"{root_key}\\{pkg_full_name}") as pkg_handle:
+                        sub_count = winreg.QueryInfoKey(pkg_handle)[0]
+                        subkeys = [
+                            winreg.EnumKey(pkg_handle, sub_idx)
+                            for sub_idx in range(sub_count)
+                        ]
+                        app_subkeys = [s for s in subkeys if s not in _UWP_IGNORED_SUBKEYS]
+                        if not app_subkeys:
+                            continue
+
+                        try:
+                            display_name = str(winreg.QueryValueEx(pkg_handle, "DisplayName")[0]).strip()
+                        except OSError:
+                            display_name = ""
+                except OSError:
+                    continue
+
+                app_id = "App" if "App" in app_subkeys else app_subkeys[0]
+                candidate_tokens = _build_uwp_tokens(pkg_name, display_name, app_id)
+                if lookup_name not in candidate_tokens:
+                    continue
+
+                if _is_uwp_denylisted(lookup_name, pkg_name, display_name, app_id):
+                    logger.warning("Pacote Store bloqueado pela denylist para '%s': %s", normalized_name, pkg_full_name)
+                    return None
+
+                aumid = f"{family_name}!{app_id}"
+                if not _AUMID_PATTERN.fullmatch(aumid):
+                    logger.warning("AUMID descartado por formato inválido: %s", aumid)
+                    return None
+
+                return f"uwp:{aumid}"
+    except OSError:
+        return None
+
+    return None
+
+
 def _resolve_safe_executable(normalized_name: str) -> str | None:
-    """Resolve um executável .exe válido no sistema para aprovação dinâmica."""
+    """Resolve um executável .exe válido ou pacote Microsoft Store (uwp:<AUMID>) para aprovação dinâmica."""
     if normalized_name in COMMON_APP_ALIASES:
         candidates = COMMON_APP_ALIASES[normalized_name]
     elif normalized_name.endswith(".exe"):
@@ -269,7 +383,20 @@ def _resolve_safe_executable(normalized_name: str) -> str | None:
             return None
         return str(path_obj)
 
-    return None
+    return _resolve_uwp_app(normalized_name)
+
+
+def _launch_resolved_target(resolved_target: str) -> None:
+    """Dispara binário .exe ou pacote UWP/MSIX validado mantendo shell=False."""
+    if resolved_target.startswith("uwp:"):
+        aumid = resolved_target.removeprefix("uwp:")
+        if not _AUMID_PATTERN.fullmatch(aumid):
+            raise ValueError(f"AUMID inválido bloqueado na execução: {aumid}")
+        explorer_bin = shutil.which("explorer.exe") or "explorer.exe"
+        subprocess.Popen([explorer_bin, f"shell:AppsFolder\\{aumid}"], shell=False)
+        return
+
+    subprocess.Popen([resolved_target], shell=False)
 
 
 def _launch_static_entry(normalized: str, entry: dict) -> dict:
@@ -385,7 +512,7 @@ def open_application(app_name: str) -> dict:
 
     try:
         if check.state == "active" and check.record is not None:
-            subprocess.Popen([resolved_path], shell=False)
+            _launch_resolved_target(resolved_path)
             logger.info(
                 "Aplicativo iniciado via permissão temporária ativa: %s -> %s (expira=%s)",
                 normalized,
@@ -436,7 +563,7 @@ def open_application(app_name: str) -> dict:
             }
 
         record = store.grant_approval(normalized, resolved_path, ttl_minutes=ttl_minutes)
-        subprocess.Popen([resolved_path], shell=False)
+        _launch_resolved_target(resolved_path)
         logger.info("Aplicativo iniciado após aprovação temporária concedida: %s -> %s", normalized, resolved_path)
         return {
             "status": "launched",
