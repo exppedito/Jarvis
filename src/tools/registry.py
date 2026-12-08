@@ -13,6 +13,10 @@ from src.tools.monitor import (
     get_monitoring_report,
     get_jarvis_health,
 )
+from src.tools.web_tools import (
+    search_web,
+    fetch_web_page,
+)
 
 # Lista de funções expostas ao modelo de linguagem
 AVAILABLE_TOOLS: list[Callable[..., dict]] = [
@@ -23,6 +27,8 @@ AVAILABLE_TOOLS: list[Callable[..., dict]] = [
     start_background_monitor,
     get_monitoring_report,
     get_jarvis_health,
+    search_web,
+    fetch_web_page,
 ]
 
 # Mapa rápido para invocação segura pelo nome
