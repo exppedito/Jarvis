@@ -87,3 +87,20 @@ Registro cronológico dos incidentes técnicos encontrados durante o desenvolvim
 - **Sintoma:** Ao atingir 1 MB em `logs/jarvis.log`, o console exibia repetidamente `--- Logging error ---` seguido de `PermissionError: [WinError 32] O arquivo já está sendo usado por outro processo` durante chamadas `logger.info()`.
 - **Causa Raiz:** A função `get_logger(name)` instanciava um `RotatingFileHandler` independente para cada sub-logger (`jarvis.brain`, `jarvis.voice.speaker`, `jarvis.tools.monitor`), mantendo múltiplos *file handles* abertos simultaneamente no mesmo arquivo. No Windows, `os.rename()` falha quando outro handle do próprio processo ainda mantém o arquivo aberto.
 - **Solução Aplicada:** Centralizado um único `_WindowsSafeRotatingFileHandler` no logger raiz `"jarvis"` em `src/utils/logger.py` com propagação (`propagate = True`) para os sub-loggers e tratamento resiliente de `PermissionError` durante `doRollover()`.
+---
+
+## Incidente 11 — Latência por Cota Diária (`429 PerDay`), `tool_use_failed` no Groq e Chaves Vazias em Ferramentas
+
+- **O Problema:** Após atingir o limite diário gratuito de 20 requisições/dia do `gemini-3.8-flash`, o assistente continuava tentando chamar o Gemini em todos os turnos seguintes antes de acionar o fallback, adicionando latência desnecessária. Além disso, no provedor secundário Groq, modelos Qwen/GPT-OSS falhavam ocasionalmente com `400 BadRequestError (tool_use_failed)` ou enviavam dicionários com chave vazia (`{"": {}}`) em funções sem argumentos.
+- **Por que aconteceu (Causa Raiz):** O `JarvisBrain` não mantinha estado de *cooldown* em memória quando recebia `GenerateRequestsPerDay`, a descoberta automática de modelos do Groq priorizava `qwen/` sem retentativa para XML malformado de ferramenta, e `execute_tool()` repassava chaves vazias diretamente via `**kwargs`.
+- **Como foi sanado:** Implementado *circuit breaker* temporal (`gemini_cooldown_until`: 3600s para `PerDay` e 30s para falhas transitórias `429/503`), priorização de `llama-3.3` no Groq com *retry* rápido para `tool_use_failed` em `src/brain/llm_client.py`, e sanitização de chaves vazias em `src/tools/registry.py`.
+- **Validação e Justificativa Técnica:** Confirmado em `logs/jarvis.log` e na suíte automatizada (`pytest`): após o primeiro `429 PerDay`, os turnos seguintes roteiam diretamente para o Groq sem desperdício de rede e ferramentas zero-arg executam na primeira tentativa.
+
+---
+
+## Incidente 12 — Oscilação Transitória do `edge-tts` (`NoAudioReceived`) e Persistência Compartilhada nos Testes da API Remota
+
+- **O Problema:** Oscilações pontuais no endpoint WebSocket do `edge-tts` geravam `edge_tts.exceptions.NoAudioReceived` sem nova tentativa, deixando o turno sem resposta falada. Na validação da fila remota de *Timed Approval* da API FastAPI (`tests/test_api_server.py`), execuções subsequentes reaproveitavam a permissão gravada no banco real `data/jarvis_security.db`, pulando a criação do item pendente.
+- **Por que aconteceu (Causa Raiz):** `JarvisSpeaker.speak()` realizava uma única tentativa assíncrona com prosódia customizada (`rate=-8%`, `pitch=-13Hz`), e o teste de integração da API não isolava o caminho do banco SQLite em diretório temporário (`tmp_path`).
+- **Como foi sanado:** Criado `_synthesize_with_resilience()` em `src/voice/speaker.py` (duas tentativas com timbre calibrado seguidas de *fallback* neutro `+0%`/`+0Hz`) e isolado o banco SQLite via `tmp_path` nos testes da API remota.
+- **Validação e Justificativa Técnica:** A síntese vocal recuperou-se automaticamente de falhas simuladas e reais do serviço TTS, e toda a suíte atingiu 81 testes unitários aprovados.
