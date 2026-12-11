@@ -124,3 +124,14 @@ Registro cronológico dos incidentes técnicos encontrados durante o desenvolvim
   1. Implementado failover bidirecional (`groq <-> gemini` e modo `auto`) em `src/brain/llm_client.py`, reduzindo retentativas para `1` quando há provedor secundário ativo, enxugando a janela deslizante para `8` mensagens e priorizando `groq` com fallback para `gemini-2.5-flash-lite`.
   2. Ampliado o limite de `ChatRequest.message` para `25000` caracteres em `src/api/server.py` (com validação de tipo `str` para `last_provider`) e ajustado o tratamento de erros JSON em `src/api/static/index.html` para formatar listas de `detail`.
 - **Validação e Justificativa Técnica:** Todos os 87 testes unitários passaram (`pytest`), a latência das respostas caiu para a faixa sub-segundo no Groq e o PWA passou a aceitar e exibir mensagens de validação de forma legível para scripts longos.
+
+---
+
+## Incidente 14 — Alta Latência no Provedor Gemini (~33s) e Erro HTTP 422 em Payloads Longos
+
+- **O Problema:** As respostas via `/api/chat` utilizando o Gemini como provedor primário apresentavam latência elevada (~33,7 segundos por turno), enquanto o envio de blocos extensos de código pelo PWA mobile (como scripts VBA de ~11.600 caracteres) falhava imediatamente com `Erro (422): [object Object]`.
+- **Por que aconteceu (Causa Raiz):** O `JarvisBrain` operava apenas com failover unidirecional (`Gemini -> Groq`) e executava até 3 retentativas síncronas com *backoff* exponencial antes de acionar o provedor secundário. Além disso, o schema Pydantic `ChatRequest` limitava `message` a `max_length=4000` caracteres, e o JavaScript do PWA exibia `data.detail` diretamente sem tratar o formato em lista (`[{"msg": ...}]`) retornado pelo FastAPI em erros de validação `422`.
+- **Como foi sanado:**
+  1. Implementado failover bidirecional (`groq <-> gemini` e modo `auto`) em `src/brain/llm_client.py`, reduzindo retentativas para `1` quando há provedor secundário ativo, enxugando a janela deslizante para `8` mensagens e priorizando `groq` com fallback para `gemini-2.5-flash-lite`.
+  2. Ampliado o limite de `ChatRequest.message` para `25000` caracteres em `src/api/server.py` (com validação de tipo `str` para `last_provider`) e ajustado o tratamento de erros JSON em `src/api/static/index.html` para formatar listas de `detail`.
+- **Validação e Justificativa Técnica:** Todos os 87 testes unitários passaram (`pytest`), a latência das respostas caiu para a faixa sub-segundo no Groq e o PWA passou a aceitar e exibir mensagens de validação de forma legível para scripts longos.
