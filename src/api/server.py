@@ -27,7 +27,7 @@ _BEARER_SCHEME = HTTPBearer(auto_error=False)
 
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=4000)
+    message: str = Field(..., min_length=1, max_length=25000)
 
 
 class ChatResponse(BaseModel):
@@ -210,7 +210,7 @@ def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0)
 
         return ChatResponse(
             reply=reply,
-            provider=active_brain.provider,
+            provider=active_brain.last_provider if isinstance(getattr(active_brain, "last_provider", None), str) else active_brain.provider,
             latency_ms=elapsed_ms,
         )
 

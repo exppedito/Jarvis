@@ -258,7 +258,7 @@
         });
         const data = await res.json();
         if (!res.ok) {
-          addMsg(`Erro (${res.status}): ${data.detail || "Falha na requisição."}`, "jarvis");
+          addMsg(`Erro (${res.status}): ${(Array.isArray((Array.isArray(data.detail) ? data.detail.map(d => d.msg).join("; ") : data.detail)) ? (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join("; ") : data.detail).map(d => d.msg).join("; ") : (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join("; ") : data.detail)) || "Falha na requisição."}`, "jarvis");
           return;
         }
         addMsg(data.reply, "jarvis", `${data.provider.toUpperCase()} • ${data.latency_ms} ms`);

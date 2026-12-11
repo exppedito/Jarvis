@@ -11,7 +11,7 @@ from src.utils.metrics import record_llm_call, set_initial_provider
 
 logger = get_logger("jarvis.brain")
 
-MAX_HISTORY_MESSAGES = 14
+MAX_HISTORY_MESSAGES = 8
 
 GROQ_TOOLS_SCHEMA = get_groq_tools_schema()
 
@@ -27,18 +27,23 @@ class JarvisBrain:
 
     def __init__(self):
         self.provider = os.getenv("LLM_PROVIDER", "gemini").lower().strip()
+        self.last_provider = self.provider
         self.system_prompt = load_system_prompt()
         self.max_output_tokens = int(os.getenv("MAX_OUTPUT_TOKENS", "450"))
         self.thinking_budget = int(os.getenv("GEMINI_THINKING_BUDGET", "0"))
         self.gemini_client = None
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
         self.gemini_history: list[types.Content] = []
         self.gemini_cooldown_until: float = 0.0
         self.groq_client = None
         self.groq_model = ""
         self.groq_history: list[dict] = []
+        self.groq_cooldown_until: float = 0.0
 
         self._initialize_provider()
+
+    def _has_fallback(self) -> bool:
+        return bool(self.gemini_client and self.groq_client)
 
     def _resolve_groq_model(self) -> str:
         """Descobre automaticamente um modelo de chat/tools ativo na conta Groq."""
@@ -93,16 +98,25 @@ class JarvisBrain:
             raise ValueError("GEMINI_API_KEY não configurada corretamente no arquivo .env.")
         if self.provider == "groq" and not self.groq_client:
             raise ValueError("GROQ_API_KEY não configurada corretamente no arquivo .env.")
-        if self.provider not in {"gemini", "groq"}:
-            raise ValueError(f"Provedor '{self.provider}' não suportado. Use 'gemini' ou 'groq'.")
+        if self.provider == "auto" and not (self.groq_client or self.gemini_client):
+            raise ValueError("Nenhuma chave válida (GROQ_API_KEY ou GEMINI_API_KEY) configurada no .env.")
+        if self.provider not in {"gemini", "groq", "auto"}:
+            raise ValueError(f"Provedor '{self.provider}' não suportado. Use 'gemini', 'groq' ou 'auto'.")
 
-        initial_model = self.gemini_model if self.provider == "gemini" else self.groq_model
-        set_initial_provider(self.provider, initial_model)
+        effective_provider = (
+            ("groq" if self.groq_client else "gemini")
+            if self.provider == "auto"
+            else self.provider
+        )
+        self.last_provider = effective_provider
+        initial_model = self.gemini_model if effective_provider == "gemini" else self.groq_model
+        set_initial_provider(effective_provider, initial_model)
         logger.info(
-            "JarvisBrain inicializado (provedor=%s, thinking_budget=%d, max_tokens=%d, groq_model=%s)",
+            "JarvisBrain inicializado (provedor=%s, thinking_budget=%d, max_tokens=%d, gemini_model=%s, groq_model=%s)",
             self.provider,
             self.thinking_budget,
             self.max_output_tokens,
+            self.gemini_model,
             self.groq_model or "N/A",
         )
 
@@ -206,14 +220,16 @@ class JarvisBrain:
         return types.GenerateContentConfig(**kwargs)
 
     def _generate_gemini_fast(self):
-        """Chama o Gemini com thinking_budget=0 e desativa o parâmetro automaticamente se o modelo não suportar."""
+        """Chama o Gemini com thinking_budget=0 e failover rápido quando há provedor secundário."""
+        retries = 1 if self._has_fallback() else 3
         try:
             return self._call_with_retry(
                 lambda: self.gemini_client.models.generate_content(
                     model=self.gemini_model,
                     contents=self.gemini_history,
                     config=self._build_gemini_config(use_thinking_budget=True),
-                )
+                ),
+                max_retries=retries,
             )
         except Exception as e:
             err_lower = str(e).lower()
@@ -224,7 +240,8 @@ class JarvisBrain:
                         model=self.gemini_model,
                         contents=self.gemini_history,
                         config=self._build_gemini_config(use_thinking_budget=False),
-                    )
+                    ),
+                    max_retries=retries,
                 )
             raise
 
@@ -275,6 +292,7 @@ class JarvisBrain:
         self._trim_groq_history()
         checkpoint = len(self.groq_history)
         self.groq_history.append({"role": "user", "content": user_input})
+        retries = 1 if self._has_fallback() else 3
 
         try:
             completion = self._call_with_retry(
@@ -285,7 +303,8 @@ class JarvisBrain:
                     tool_choice="auto",
                     temperature=0.7,
                     max_tokens=self.max_output_tokens,
-                )
+                ),
+                max_retries=retries,
             )
 
             message = completion.choices[0].message
@@ -329,7 +348,8 @@ class JarvisBrain:
                         tool_choice="auto",
                         temperature=0.7,
                         max_tokens=self.max_output_tokens,
-                    )
+                    ),
+                    max_retries=retries,
                 )
                 message = completion.choices[0].message
 
@@ -342,14 +362,17 @@ class JarvisBrain:
             raise
 
     def think(self, user_input: str) -> str:
-        """Processa a entrada do usuário, mede latência em tempo real e aciona fallback se necessário."""
+        """Processa a entrada do usuário, mede latência em tempo real e aciona failover bidirecional."""
         start_time = time.perf_counter()
+        primary = ("groq" if self.groq_client else "gemini") if self.provider == "auto" else self.provider
+
         try:
-            if self.provider == "gemini":
+            if primary == "gemini":
                 if self.groq_client and time.monotonic() < self.gemini_cooldown_until:
                     fallback_start = time.perf_counter()
                     reply = self._think_groq(user_input)
                     latency_ms = (time.perf_counter() - fallback_start) * 1000
+                    self.last_provider = "groq"
                     record_llm_call("groq", self.groq_model, latency_ms, used_fallback=True, failed=False)
                     print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
                     return reply
@@ -357,6 +380,7 @@ class JarvisBrain:
                 try:
                     reply = self._think_gemini(user_input)
                     latency_ms = (time.perf_counter() - start_time) * 1000
+                    self.last_provider = "gemini"
                     record_llm_call("gemini", self.gemini_model, latency_ms, used_fallback=False, failed=False)
                     print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GEMINI / {self.gemini_model})")
                     return reply
@@ -366,28 +390,58 @@ class JarvisBrain:
                         code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
                     )
                     if should_fallback and self.groq_client:
-                        cooldown_sec = 3600.0 if "PerDay" in err_str else 30.0
+                        cooldown_sec = 3600.0 if "PerDay" in err_str else 60.0
                         self.gemini_cooldown_until = time.monotonic() + cooldown_sec
                         logger.warning("Failover acionado (Gemini -> Groq/%s): %s", self.groq_model, e)
                         print(f"  [SISTEMA -> FALLBACK]: Alternando para Groq ({self.groq_model})...")
                         fallback_start = time.perf_counter()
                         reply = self._think_groq(user_input)
                         latency_ms = (time.perf_counter() - fallback_start) * 1000
+                        self.last_provider = "groq"
                         record_llm_call("groq", self.groq_model, latency_ms, used_fallback=True, failed=False)
                         print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
                         return reply
                     raise
 
-            reply = self._think_groq(user_input)
-            latency_ms = (time.perf_counter() - start_time) * 1000
-            record_llm_call("groq", self.groq_model, latency_ms, used_fallback=False, failed=False)
-            print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
-            return reply
+            # Primário: Groq (baixa latência LPU) com failover automático para Gemini
+            if self.gemini_client and time.monotonic() < self.groq_cooldown_until:
+                fallback_start = time.perf_counter()
+                reply = self._think_gemini(user_input)
+                latency_ms = (time.perf_counter() - fallback_start) * 1000
+                self.last_provider = "gemini"
+                record_llm_call("gemini", self.gemini_model, latency_ms, used_fallback=True, failed=False)
+                print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GEMINI / {self.gemini_model})")
+                return reply
+
+            try:
+                reply = self._think_groq(user_input)
+                latency_ms = (time.perf_counter() - start_time) * 1000
+                self.last_provider = "groq"
+                record_llm_call("groq", self.groq_model, latency_ms, used_fallback=False, failed=False)
+                print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
+                return reply
+            except Exception as e:
+                err_str = str(e)
+                should_fallback = any(
+                    code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "tool_use_failed")
+                )
+                if should_fallback and self.gemini_client:
+                    self.groq_cooldown_until = time.monotonic() + 60.0
+                    logger.warning("Failover acionado (Groq -> Gemini/%s): %s", self.gemini_model, e)
+                    print(f"  [SISTEMA -> FALLBACK]: Alternando para Gemini ({self.gemini_model})...")
+                    fallback_start = time.perf_counter()
+                    reply = self._think_gemini(user_input)
+                    latency_ms = (time.perf_counter() - fallback_start) * 1000
+                    self.last_provider = "gemini"
+                    record_llm_call("gemini", self.gemini_model, latency_ms, used_fallback=True, failed=False)
+                    print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GEMINI / {self.gemini_model})")
+                    return reply
+                raise
 
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
-            record_llm_call(self.provider, "error", latency_ms, used_fallback=False, failed=True)
-            logger.error("Falha na comunicação neural (provedor=%s): %s", self.provider, e, exc_info=True)
+            record_llm_call(primary, "error", latency_ms, used_fallback=False, failed=True)
+            logger.error("Falha na comunicação neural (provedor=%s): %s", primary, e, exc_info=True)
             return self._format_clean_error(e)
 
     def reset_memory(self) -> None:
