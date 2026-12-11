@@ -104,3 +104,12 @@ Registro cronológico dos incidentes técnicos encontrados durante o desenvolvim
 - **Por que aconteceu (Causa Raiz):** `JarvisSpeaker.speak()` realizava uma única tentativa assíncrona com prosódia customizada (`rate=-8%`, `pitch=-13Hz`), e o teste de integração da API não isolava o caminho do banco SQLite em diretório temporário (`tmp_path`).
 - **Como foi sanado:** Criado `_synthesize_with_resilience()` em `src/voice/speaker.py` (duas tentativas com timbre calibrado seguidas de *fallback* neutro `+0%`/`+0Hz`) e isolado o banco SQLite via `tmp_path` nos testes da API remota.
 - **Validação e Justificativa Técnica:** A síntese vocal recuperou-se automaticamente de falhas simuladas e reais do serviço TTS, e toda a suíte atingiu 81 testes unitários aprovados.
+
+---
+
+## Incidente 13 — Incompatibilidade do Tailscale no iOS 15 (iPhone 7 Plus), Interface VirtualBox e DNS no WireGuard
+
+- **O Problema:** Ao tentar parear o cliente mobile (iPhone 7 Plus) com o servidor FastAPI do J.A.R.V.I.S. na porta `8000`, o aplicativo oficial do Tailscale não pôde ser instalado por exigir iOS 16.0 ou superior. Na migração alternativa para o **WireGuard**, o túnel conectava sem tráfego útil devido ao apontamento para um adaptador de rede virtual do VirtualBox e falha de resolução DNS no iOS.
+- **Por que aconteceu (Causa Raiz):** Dispositivos Apple limitados ao iOS 15 não suportam versões atuais do cliente Tailscale. Além disso, o `ipconfig` do Windows 11 exibia múltiplas interfaces (`Ethernet 6` com `192.168.56.1` pertencente ao VirtualBox Host-Only Network e `Ethernet 5` com `192.168.0.10` na LAN física), e o cliente iOS do WireGuard exige servidor DNS explícito (`1.1.1.1`) na seção `[Interface]` para rotear consultas corretamente quando o túnel está ativo.
+- **Como foi sanado:** Configuramos um túnel ponto a ponto **WireGuard** (`10.77.0.1/24` no host Windows e `10.77.0.2/32` no iPhone), apontando o `Endpoint` para o IPv4 real da rede local (`192.168.0.10:51820`), definindo `DNS = 1.1.1.1` no cliente iOS e vinculando o servidor FastAPI com `JARVIS_API_HOST=0.0.0.0`.
+- **Validação e Justificativa Técnica:** O PWA mobile conectou em `http://10.77.0.1:8000`, validou a autenticação Bearer com indicador verde em `/api/health` e executou tanto diálogos com o LLM quanto pesquisas web em tempo real pelo navegador do celular.

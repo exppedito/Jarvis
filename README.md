@@ -10,7 +10,7 @@ Construir um assistente de voz, texto, acesso remoto e automação residencial f
 
 ### Pilares da Arquitetura
 
-* **Custo Zero (100% Gratuito):** Utiliza tiers gratuitos de APIs de inferência em nuvem combinados com processamento local leve de áudio, busca web gratuita, rede privada Tailscale e automação local via Home Assistant/MQTT.
+* **Custo Zero (100% Gratuito):** Utiliza tiers gratuitos de APIs de inferência em nuvem combinados com processamento local leve de áudio, busca web gratuita, rede privada Tailscale / WireGuard e automação local via Home Assistant/MQTT.
 * **Arquitetura Híbrida (Low-RAM Footprint):** O raciocínio pesado é delegado para LLMs via API, enquanto a transcrição de voz roda localmente em CPU (`Faster-Whisper INT8` em memória), mantendo a GPU local livre e o consumo de RAM abaixo de 600 MB (ou ~45 MB no servidor headless FastAPI).
 * **Alta Disponibilidade Multi-Provider & Baixa Latência:** Comunicação protegida por *Retry com Exponential Backoff*, `thinking_budget=0` no Gemini Flash, *circuit breaker* com *cooldown* para cota diária (`PerDay`), janela deslizante de histórico (*Sliding Window*), recuperação de *tool calls* malformadas e alternância automática entre provedores (`Google Gemini` → `Groq`).
 * **Segurança por Design (Whitelists, Timed Approval, Anti-SSRF & Bearer Auth):** O modelo de linguagem **nunca** possui acesso direto ao terminal (`CMD`/`Bash`). Toda ação local passa por validação explícita (`config/permissions.json` + `sqlite3` com TTL) via `shell=False`, dispositivos residenciais obedecem estritamente a `config/home_map.yaml`, consultas web bloqueiam endereços locais/privados e a API remota exige autenticação por *Bearer Token*.
@@ -21,7 +21,7 @@ Construir um assistente de voz, texto, acesso remoto e automação residencial f
 ## 🧠 Arquitetura e Fluxo de Execução
 
 ```text
-[Entrada Local: Voz / Texto]          [Entrada Remota: Mobile PWA via Tailscale]
+[Entrada Local: Voz / Texto]          [Entrada Remota: Mobile PWA via Tailscale / WireGuard]
             │                                            │
             ▼                                            ▼
 [1. STT Local (Faster-Whisper RAM)]        [API FastAPI + Bearer Token Auth]
@@ -56,7 +56,7 @@ Construir um assistente de voz, texto, acesso remoto e automação residencial f
 | **Cérebro (LLM)** | Google Gemini (`gemini-3.8-flash`, `thinking_budget=0`) + Groq | Processamento de linguagem natural de baixa latência, *circuit breaker* de cota e failover dinâmico. |
 | **Ouvidos (STT)** | Faster-Whisper (`int8`) + `sounddevice` + `numpy` | Captura de microfone e transcrição local em CPU direto da RAM (*Zero-Disk I/O*) com filtro VAD. |
 | **Voz (TTS)** | Edge-TTS + `FFmpeg` (Pipe DSP) + `pygame` | Síntese neural em português, equalização acústica em memória, *retry* com prosódia neutra e `--audition`. |
-| **API & Acesso Remoto** | `FastAPI`, `Uvicorn`, `Tailscale`, PWA (HTML/JS puro) | Servidor desacoplado, autenticação Bearer, fila remota de aprovação e interface mobile instalável. |
+| **API & Acesso Remoto** | `FastAPI`, `Uvicorn`, `Tailscale / WireGuard`, PWA (HTML/JS puro) | Servidor desacoplado, autenticação Bearer, fila remota de aprovação e interface mobile instalável. |
 | **Casa Inteligente (IoT)** | `Home Assistant` REST API (`urllib`) + `MQTT` + PyYAML | Controle e leitura de dispositivos mapeados em whitelist declarativa (`config/home_map.yaml`). |
 | **Telemetria & Segurança** | `psutil`, `threading`, `subprocess`, `sqlite3` | Telemetria instantânea, daemon de monitoramento em background, *self-health* e launcher seguro. |
 | **Conectividade Web** | `ddgs`, `urllib.request`, `html.parser` | Pesquisa em tempo real na internet e leitura limpa de páginas com limite de buffer e proteção anti-SSRF. |
@@ -73,7 +73,7 @@ Para mitigar riscos de execução indevida por alucinação do modelo, o assiste
 3. O módulo `app_launcher.py` valida se o alvo existe dentro de `config/permissions.json` e invoca o binário resolvido sem interpretador de shell (`shell=False`).
 4. Para executáveis e aplicativos UWP/Microsoft Store fora da whitelist estática, uma *denylist* fixa bloqueia shells, interpretadores, WSL e binários críticos do sistema; aplicativos comuns liberam fluxo de **Timed Approval** persistido em `sqlite3` (`data/jarvis_security.db`) com TTL configurável (`TIMED_APPROVAL_TTL_MINUTES`), exigindo sempre confirmação explícita do usuário (via terminal local ou fila remota `/api/approvals` no PWA) fora do controle do LLM.
 5. Nas ferramentas de internet (`src/tools/web_tools.py`), URLs passam por validação estrita de esquema (`http://` / `https://`) e resolução DNS antes e depois de redirecionamentos, bloqueando acessos a `localhost`, faixas privadas RFC 1918, link-local e metadados internos (proteção SSRF), além de limitar downloads a 256 KB em memória.
-6. No servidor remoto (`src/api/server.py`), todos os endpoints `/api/*` exigem cabeçalho `Authorization: Bearer <JARVIS_API_TOKEN>` validado em tempo constante (`hmac.compare_digest`), operando preferencialmente sobre a interface privada criptografada do Tailscale.
+6. No servidor remoto (`src/api/server.py`), todos os endpoints `/api/*` exigem cabeçalho `Authorization: Bearer <JARVIS_API_TOKEN>` validado em tempo constante (`hmac.compare_digest`), operando preferencialmente sobre a interface privada criptografada do Tailscale / WireGuard.
 7. Na automação residencial (`src/tools/smart_home.py`), apenas identificadores e ações explicitamente declarados em `config/home_map.yaml` sobre domínios seguros (`light`, `switch`, `fan`, `climate`, `cover`, `sensor`, `binary_sensor`, `scene`, `script`) são executados.
 
 ---
@@ -188,7 +188,7 @@ MQTT_PORT=1883
 # Iniciar o assistente local (modo voz ou texto)
 python -m src.main
 
-# Iniciar o servidor API + PWA para acesso remoto (ex.: via Tailscale)
+# Iniciar o servidor API + PWA para acesso remoto (ex.: via Tailscale / WireGuard)
 python -m src.api.server
 
 # Testar e comparar perfis vocais no terminal
@@ -213,7 +213,7 @@ python -m pytest
 * [x] **Pré-v2.0 (Higiene & Base de Testes):** Unificação de schemas de ferramentas, validação estrita de esquema URI e suíte automatizada (`pytest`).
 * [x] **v2.0 — Pilar 1:** Permissões dinâmicas com consentimento temporário (*Timed Approval* via `sqlite3`, suporte UWP/Store e *denylist* fixa).
 * [x] **v2.0 — Pilar 2:** Conectividade web em tempo real e leitura limpa de páginas a custo zero (`src/tools/web_tools.py`).
-* [x] **v2.0 — Pilar 3:** API desacoplada (`FastAPI`) + acesso remoto criptografado (`Tailscale` + `PWA`).
+* [x] **v2.0 — Pilar 3:** API desacoplada (`FastAPI`) + acesso remoto criptografado (`Tailscale / WireGuard` + `PWA`).
 * [x] **v2.0 — Pilar 4:** Integração residencial (`Home Assistant` & `MQTT` em `src/tools/smart_home.py`).
 
 ---
