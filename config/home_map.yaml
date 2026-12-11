@@ -1,0 +1,41 @@
+# Whitelist declarativa de dispositivos residenciais autorizados para o J.A.R.V.I.S.
+# Apenas dispositivos e ações listados aqui podem ser consultados ou acionados pelo LLM.
+
+devices:
+  luz_quarto:
+    name: "Luz do Quarto"
+    room: "Quarto"
+    protocol: "home_assistant"
+    entity_id: "light.quarto"
+    allowed_actions: ["turn_on", "turn_off", "toggle", "status"]
+
+  luz_sala:
+    name: "Luz da Sala"
+    room: "Sala"
+    protocol: "home_assistant"
+    entity_id: "light.sala"
+    allowed_actions: ["turn_on", "turn_off", "toggle", "status"]
+
+  tomada_bancada:
+    name: "Tomada da Bancada"
+    room: "Escritório"
+    protocol: "home_assistant"
+    entity_id: "switch.tomada_bancada"
+    allowed_actions: ["turn_on", "turn_off", "toggle", "status"]
+
+  ventilador_quarto:
+    name: "Ventilador do Quarto"
+    room: "Quarto"
+    protocol: "mqtt"
+    command_topic: "casa/quarto/ventilador/set"
+    payload_map:
+      turn_on: "ON"
+      turn_off: "OFF"
+    allowed_actions: ["turn_on", "turn_off"]
+
+  temperatura_quarto:
+    name: "Sensor de Temperatura do Quarto"
+    room: "Quarto"
+    protocol: "home_assistant"
+    entity_id: "sensor.temperatura_quarto"
+    allowed_actions: ["status"]

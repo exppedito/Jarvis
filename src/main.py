@@ -1,9 +1,52 @@
 import sys
 from dotenv import load_dotenv
 from src.brain.llm_client import JarvisBrain
+from src.tools.app_launcher import set_approval_handler
 from src.tools.monitor import stop_background_monitor
 from src.voice.listener import JarvisListener
 from src.voice.speaker import JarvisSpeaker
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+
+def _drain_keyboard_buffer() -> None:
+    """Descarta teclas residuais no buffer do console Windows antes de ler a próxima entrada."""
+    if msvcrt is None or not sys.stdin or not sys.stdin.isatty():
+        return
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
+
+def _make_cli_approval_handler(speaker: JarvisSpeaker | None = None):
+    """Cria o prompt determinístico de confirmação humana fora do controle do LLM."""
+
+    def _confirm(request: dict) -> bool:
+        reason_label = {
+            "not_found": "Permissão inédita",
+            "expired": "Permissão expirada",
+            "path_mismatch": "Caminho do executável alterado",
+        }.get(request.get("status_reason", "not_found"), "Solicitação de acesso")
+
+        print("\n" + "=" * 56)
+        print(f"  [SEGURANÇA -> {reason_label.upper()}]")
+        print(f"  Aplicativo : {request['app']}")
+        print(f"  Alvo       : {request['resolved_path']}")
+        print(f"  Validade   : {request['ttl_minutes']} minuto(s)")
+        print("=" * 56)
+
+        if speaker:
+            speaker.speak(
+                f"Solicitação de acesso temporário para {request['app']}. Confirme no terminal, senhor."
+            )
+
+        _drain_keyboard_buffer()
+        answer = input("  Autorizar execução temporária? [s/N]: ").strip().lower()
+        return answer in {"s", "sim", "y", "yes"}
+
+    return _confirm
 
 
 def main():
@@ -33,6 +76,8 @@ def main():
             print(f"[AVISO ÁUDIO]: Falha ao iniciar subsistema de voz ({e}). Alternando para modo texto.")
             voice_enabled = False
 
+    set_approval_handler(_make_cli_approval_handler(speaker))
+
     print(f"\nOnline (Provedor: {jarvis.provider.upper()} | Voz: {'ATIVA' if voice_enabled else 'DESATIVADA'}).")
     if voice_enabled:
         print("Pressione [ENTER] vazio para abrir o microfone, digite uma mensagem ou 'sair' para encerrar.\n")
@@ -42,10 +87,12 @@ def main():
 
     try:
         while True:
+            _drain_keyboard_buffer()
             if voice_enabled:
                 raw_input = input("Você [ENTER p/ falar ou digite]: ").strip()
                 if raw_input == "":
                     user_text = listener.listen_push_to_talk()
+                    _drain_keyboard_buffer()
                     if not user_text:
                         print("  [SISTEMA]: Nenhuma fala detectada.\n")
                         continue
@@ -80,6 +127,7 @@ def main():
     except KeyboardInterrupt:
         print("\nJ.A.R.V.I.S.: Interrupção detectada. Desligando.")
     finally:
+        set_approval_handler(None)
         stop_background_monitor()
         if speaker:
             speaker.close()

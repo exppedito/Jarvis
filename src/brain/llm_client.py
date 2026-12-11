@@ -5,7 +5,7 @@ from google import genai
 from google.genai import types
 from groq import Groq
 from src.brain.prompt import load_system_prompt
-from src.tools.registry import AVAILABLE_TOOLS, execute_tool
+from src.tools.registry import AVAILABLE_TOOLS, execute_tool, get_groq_tools_schema
 from src.utils.logger import get_logger
 from src.utils.metrics import record_llm_call, set_initial_provider
 
@@ -13,77 +13,13 @@ logger = get_logger("jarvis.brain")
 
 MAX_HISTORY_MESSAGES = 14
 
-GROQ_TOOLS_SCHEMA = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_system_telemetry",
-            "description": "Coleta métricas em tempo real de CPU, memória RAM, disco, tempo de atividade e data/hora local.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "open_application",
-            "description": "Abre um aplicativo ou link autorizado na whitelist (config/permissions.json).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "app_name": {
-                        "type": "string",
-                        "description": "Identificador do aplicativo (ex: 'vscode', 'calculadora', 'bloco_de_notas', 'explorador', 'github', 'youtube', 'navegador').",
-                    }
-                },
-                "required": ["app_name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_allowed_applications",
-            "description": "Lista todos os aplicativos e links que o J.A.R.V.I.S. tem permissão para abrir.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "start_background_monitor",
-            "description": "Inicia o monitoramento autônomo de CPU, RAM e processos em segundo plano por X minutos sem travar o assistente.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "duration_minutes": {
-                        "type": "integer",
-                        "description": "Duração total do monitoramento em minutos (entre 1 e 30; padrão 5).",
-                    },
-                    "interval_seconds": {
-                        "type": "integer",
-                        "description": "Intervalo entre amostras em segundos (entre 2 e 60; padrão 5).",
-                    },
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_monitoring_report",
-            "description": "Retorna o relatório consolidado com médias, picos, quedas, processos ofensores e recomendações do monitoramento em background.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_jarvis_health",
-            "description": "Retorna a telemetria interna de saúde operacional do próprio J.A.R.V.I.S. (uso de RAM/CPU do processo, latência das APIs, provedor ativo e fallbacks).",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-]
+GROQ_TOOLS_SCHEMA = get_groq_tools_schema()
+
+
+def _is_configured_key(value: str) -> bool:
+    """Verifica se a chave de API informada não é vazia nem placeholder de exemplo."""
+    cleaned = value.strip()
+    return bool(cleaned) and not cleaned.lower().startswith("sua_chave")
 
 
 class JarvisBrain:
@@ -97,6 +33,7 @@ class JarvisBrain:
         self.gemini_client = None
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
         self.gemini_history: list[types.Content] = []
+        self.gemini_cooldown_until: float = 0.0
         self.groq_client = None
         self.groq_model = ""
         self.groq_history: list[dict] = []
@@ -120,12 +57,12 @@ class JarvisBrain:
             ]
 
             preferred_prefixes = (
+                "llama-3.3",
                 "meta-llama/llama-4",
                 "llama-4",
-                "qwen/",
-                "openai/gpt-oss",
-                "llama-3.3",
                 "llama-3.1",
+                "openai/gpt-oss",
+                "qwen/",
             )
             for prefix in preferred_prefixes:
                 for model_id in chat_models:
@@ -143,11 +80,11 @@ class JarvisBrain:
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
 
-        if gemini_key and gemini_key != "sua_chave_aqui":
+        if _is_configured_key(gemini_key):
             self.gemini_client = genai.Client(api_key=gemini_key)
             self.gemini_history = []
 
-        if groq_key and groq_key != "sua_chave_opcional_aqui":
+        if _is_configured_key(groq_key):
             self.groq_client = Groq(api_key=groq_key)
             self.groq_model = self._resolve_groq_model()
             self.groq_history = [{"role": "system", "content": self.system_prompt}]
@@ -195,7 +132,7 @@ class JarvisBrain:
             cut_idx += 1
 
     def _call_with_retry(self, func, max_retries: int = 3):
-        """Executa chamadas à API com backoff para falhas transitórias (ignora retry em cota diária esgotada)."""
+        """Executa chamadas à API com backoff para falhas transitórias e tool_use_failed."""
         delay = 1.5
         for attempt in range(1, max_retries + 1):
             try:
@@ -204,9 +141,26 @@ class JarvisBrain:
                 err_str = str(e)
                 if "PerDay" in err_str:
                     raise
-                is_transient = any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+
+                if "tool_use_failed" in err_str and attempt < max_retries:
+                    logger.warning(
+                        "Groq gerou tool_call malformada (tentativa %d/%d). Reexecutando...",
+                        attempt,
+                        max_retries,
+                    )
+                    time.sleep(0.35)
+                    continue
+
+                is_transient = any(
+                    code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
+                )
                 if is_transient and attempt < max_retries:
-                    logger.warning("Falha transitória na tentativa %d/%d. Nova tentativa em %.1fs.", attempt, max_retries, delay)
+                    logger.warning(
+                        "Falha transitória na tentativa %d/%d. Nova tentativa em %.1fs.",
+                        attempt,
+                        max_retries,
+                        delay,
+                    )
                     time.sleep(delay)
                     delay *= 2
                     continue
@@ -224,6 +178,9 @@ class JarvisBrain:
 
         if "503" in err_str or "UNAVAILABLE" in err_str:
             return "Senhor, os servidores neurais estão sobrecarregados no momento. Tente novamente em alguns segundos."
+
+        if "tool_use_failed" in err_str:
+            return "Senhor, o modelo secundário falhou ao formatar o comando da ferramenta. Tente reformular a solicitação."
 
         if any(code in err_str for code in ("401", "403", "API_KEY_INVALID", "invalid_api_key", "authentication")):
             return "Senhor, a chave de autenticação da API foi recusada. Verifique suas credenciais no arquivo de ambiente."
@@ -389,6 +346,14 @@ class JarvisBrain:
         start_time = time.perf_counter()
         try:
             if self.provider == "gemini":
+                if self.groq_client and time.monotonic() < self.gemini_cooldown_until:
+                    fallback_start = time.perf_counter()
+                    reply = self._think_groq(user_input)
+                    latency_ms = (time.perf_counter() - fallback_start) * 1000
+                    record_llm_call("groq", self.groq_model, latency_ms, used_fallback=True, failed=False)
+                    print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GROQ / {self.groq_model})")
+                    return reply
+
                 try:
                     reply = self._think_gemini(user_input)
                     latency_ms = (time.perf_counter() - start_time) * 1000
@@ -396,10 +361,13 @@ class JarvisBrain:
                     print(f"  [LATÊNCIA]: {latency_ms:.0f} ms (GEMINI / {self.gemini_model})")
                     return reply
                 except Exception as e:
+                    err_str = str(e)
                     should_fallback = any(
-                        code in str(e) for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+                        code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
                     )
                     if should_fallback and self.groq_client:
+                        cooldown_sec = 3600.0 if "PerDay" in err_str else 30.0
+                        self.gemini_cooldown_until = time.monotonic() + cooldown_sec
                         logger.warning("Failover acionado (Gemini -> Groq/%s): %s", self.groq_model, e)
                         print(f"  [SISTEMA -> FALLBACK]: Alternando para Groq ({self.groq_model})...")
                         fallback_start = time.perf_counter()

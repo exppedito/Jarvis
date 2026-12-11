@@ -1,0 +1,9 @@
+{
+  "name": "J.A.R.V.I.S. Mobile HUD",
+  "short_name": "J.A.R.V.I.S.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#0ea5e9",
+  "icons": []
+}
