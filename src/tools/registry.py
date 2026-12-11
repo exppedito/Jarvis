@@ -17,6 +17,10 @@ from src.tools.web_tools import (
     search_web,
     fetch_web_page,
 )
+from src.tools.smart_home import (
+    list_smart_home_devices,
+    control_smart_home_device,
+)
 
 # Lista de funções expostas ao modelo de linguagem
 AVAILABLE_TOOLS: list[Callable[..., dict]] = [
@@ -29,6 +33,8 @@ AVAILABLE_TOOLS: list[Callable[..., dict]] = [
     get_jarvis_health,
     search_web,
     fetch_web_page,
+    list_smart_home_devices,
+    control_smart_home_device,
 ]
 
 # Mapa rápido para invocação segura pelo nome

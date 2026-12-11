@@ -1,19 +1,19 @@
 # 🤖 J.A.R.V.I.S. — Assistente Pessoal de Desktop com IA
 
-Assistente pessoal modular desenvolvido em **Python**, inspirado no J.A.R.V.I.S., projetado para operar com **custo zero**, baixo consumo de recursos locais e **controle estrito de permissões** sobre o sistema operacional.
+Assistente pessoal modular desenvolvido em **Python**, inspirado no J.A.R.V.I.S., projetado para operar com **custo zero**, baixo consumo de recursos locais e **controle estrito de permissões** sobre o sistema operacional e dispositivos residenciais.
 
 ---
 
 ## 🎯 Objetivo do Projeto
 
-Construir um assistente de voz, texto e acesso remoto fluido, dotado de personalidade própria e capaz de interagir com o computador do usuário e com a web (telemetria de hardware, monitoramento autônomo, pesquisas na internet em tempo real, abertura de aplicativos autorizados e automação de rotinas) sem expor o sistema a execuções arbitrárias de comandos.
+Construir um assistente de voz, texto, acesso remoto e automação residencial fluido, dotado de personalidade própria e capaz de interagir com o computador do usuário, com a web e com a casa inteligente (telemetria de hardware, monitoramento autônomo, pesquisas na internet em tempo real, abertura de aplicativos autorizados e controle de dispositivos IoT) sem expor o sistema a execuções arbitrárias de comandos.
 
 ### Pilares da Arquitetura
 
-* **Custo Zero (100% Gratuito):** Utiliza tiers gratuitos de APIs de inferência em nuvem combinados com processamento local leve de áudio, busca web gratuita e rede privada Tailscale.
+* **Custo Zero (100% Gratuito):** Utiliza tiers gratuitos de APIs de inferência em nuvem combinados com processamento local leve de áudio, busca web gratuita, rede privada Tailscale e automação local via Home Assistant/MQTT.
 * **Arquitetura Híbrida (Low-RAM Footprint):** O raciocínio pesado é delegado para LLMs via API, enquanto a transcrição de voz roda localmente em CPU (`Faster-Whisper INT8` em memória), mantendo a GPU local livre e o consumo de RAM abaixo de 600 MB (ou ~45 MB no servidor headless FastAPI).
 * **Alta Disponibilidade Multi-Provider & Baixa Latência:** Comunicação protegida por *Retry com Exponential Backoff*, `thinking_budget=0` no Gemini Flash, *circuit breaker* com *cooldown* para cota diária (`PerDay`), janela deslizante de histórico (*Sliding Window*), recuperação de *tool calls* malformadas e alternância automática entre provedores (`Google Gemini` → `Groq`).
-* **Segurança por Design (Whitelist, Timed Approval, Anti-SSRF & Bearer Auth):** O modelo de linguagem **nunca** possui acesso direto ao terminal (`CMD`/`Bash`). Toda ação local passa por validação explícita (`config/permissions.json` + `sqlite3` com TTL) via `shell=False`, consultas web bloqueiam endereços locais/privados e a API remota exige autenticação por *Bearer Token*.
+* **Segurança por Design (Whitelists, Timed Approval, Anti-SSRF & Bearer Auth):** O modelo de linguagem **nunca** possui acesso direto ao terminal (`CMD`/`Bash`). Toda ação local passa por validação explícita (`config/permissions.json` + `sqlite3` com TTL) via `shell=False`, dispositivos residenciais obedecem estritamente a `config/home_map.yaml`, consultas web bloqueiam endereços locais/privados e a API remota exige autenticação por *Bearer Token*.
 * **Observabilidade, Self-Health & Áudio Calibrado:** Rastreamentos técnicos são isolados em log rotativo único (`logs/jarvis.log`), o assistente monitora sua própria saúde operacional, executa coletas de telemetria em segundo plano e aplica pós-processamento acústico em memória via FFmpeg com *fallback* resiliente.
 
 ---
@@ -35,10 +35,10 @@ Construir um assistente de voz, texto e acesso remoto fluido, dotado de personal
           └──► (Intenção de ação via Function Calling)
                     │
                     ▼
-          [3. Camada de Segurança (Whitelist / Timed Approval / Anti-SSRF)]
+          [3. Camada de Segurança (Whitelists / Timed Approval / Anti-SSRF)]
                     │
                     ▼
-          [4. Execução Isolada (Tools, Monitor Daemon & Web)]
+          [4. Execução Isolada (Desktop, Monitor, Web & Smart Home)]
                     │
                     ▼
           [Retorno estruturado para o LLM] ───────────────────────────────┐
@@ -57,6 +57,7 @@ Construir um assistente de voz, texto e acesso remoto fluido, dotado de personal
 | **Ouvidos (STT)** | Faster-Whisper (`int8`) + `sounddevice` + `numpy` | Captura de microfone e transcrição local em CPU direto da RAM (*Zero-Disk I/O*) com filtro VAD. |
 | **Voz (TTS)** | Edge-TTS + `FFmpeg` (Pipe DSP) + `pygame` | Síntese neural em português, equalização acústica em memória, *retry* com prosódia neutra e `--audition`. |
 | **API & Acesso Remoto** | `FastAPI`, `Uvicorn`, `Tailscale`, PWA (HTML/JS puro) | Servidor desacoplado, autenticação Bearer, fila remota de aprovação e interface mobile instalável. |
+| **Casa Inteligente (IoT)** | `Home Assistant` REST API (`urllib`) + `MQTT` + PyYAML | Controle e leitura de dispositivos mapeados em whitelist declarativa (`config/home_map.yaml`). |
 | **Telemetria & Segurança** | `psutil`, `threading`, `subprocess`, `sqlite3` | Telemetria instantânea, daemon de monitoramento em background, *self-health* e launcher seguro. |
 | **Conectividade Web** | `ddgs`, `urllib.request`, `html.parser` | Pesquisa em tempo real na internet e leitura limpa de páginas com limite de buffer e proteção anti-SSRF. |
 | **Observabilidade & Config** | `logging` (RotatingFileHandler), `python-dotenv`, `PyYAML`, JSON | Isolamento de logs técnicos, métricas de latência, credenciais, personalidade e regras de permissão. |
@@ -68,11 +69,12 @@ Construir um assistente de voz, texto e acesso remoto fluido, dotado de personal
 Para mitigar riscos de execução indevida por alucinação do modelo, o assistente opera sob o princípio do **menor privilégio**:
 
 1. O LLM recebe apenas as assinaturas das ferramentas registradas em `src/tools/registry.py` (com sanitização automática de argumentos vazios antes da execução).
-2. Quando o usuário solicita uma ação (ex.: *"Abrir a calculadora"* ou *"Abrir o WhatsApp"*), o modelo retorna apenas uma intenção estruturada em JSON.
+2. Quando o usuário solicita uma ação (ex.: *"Abrir a calculadora"*, *"Abrir o WhatsApp"* ou *"Ligar a luz do quarto"*), o modelo retorna apenas uma intenção estruturada em JSON.
 3. O módulo `app_launcher.py` valida se o alvo existe dentro de `config/permissions.json` e invoca o binário resolvido sem interpretador de shell (`shell=False`).
 4. Para executáveis e aplicativos UWP/Microsoft Store fora da whitelist estática, uma *denylist* fixa bloqueia shells, interpretadores, WSL e binários críticos do sistema; aplicativos comuns liberam fluxo de **Timed Approval** persistido em `sqlite3` (`data/jarvis_security.db`) com TTL configurável (`TIMED_APPROVAL_TTL_MINUTES`), exigindo sempre confirmação explícita do usuário (via terminal local ou fila remota `/api/approvals` no PWA) fora do controle do LLM.
 5. Nas ferramentas de internet (`src/tools/web_tools.py`), URLs passam por validação estrita de esquema (`http://` / `https://`) e resolução DNS antes e depois de redirecionamentos, bloqueando acessos a `localhost`, faixas privadas RFC 1918, link-local e metadados internos (proteção SSRF), além de limitar downloads a 256 KB em memória.
 6. No servidor remoto (`src/api/server.py`), todos os endpoints `/api/*` exigem cabeçalho `Authorization: Bearer <JARVIS_API_TOKEN>` validado em tempo constante (`hmac.compare_digest`), operando preferencialmente sobre a interface privada criptografada do Tailscale.
+7. Na automação residencial (`src/tools/smart_home.py`), apenas identificadores e ações explicitamente declarados em `config/home_map.yaml` sobre domínios seguros (`light`, `switch`, `fan`, `climate`, `cover`, `sensor`, `binary_sensor`, `scene`, `script`) são executados.
 
 ---
 
@@ -90,8 +92,9 @@ Jarvis/
 │   └── TROUBLESHOOTING.md   # Diário de incidentes, causa raiz e resoluções técnicas
 ├── config/
 │   ├── permissions.json     # Whitelist de aplicativos e diretórios permitidos
-│   └── personality.yaml     # Diretrizes de tom, comportamento e identidade do assistente
-├── tests/                   # Suíte automatizada de testes unitários (81 testes via pytest)
+│   ├── personality.yaml     # Diretrizes de tom, comportamento e identidade do assistente
+│   └── home_map.yaml        # Whitelist declarativa de cômodos, dispositivos e ações IoT
+├── tests/                   # Suíte automatizada de testes unitários (87 testes via pytest)
 └── src/
     ├── __init__.py
     ├── main.py              # Loop principal híbrido local (voz + texto) e orquestração CLI
@@ -120,7 +123,8 @@ Jarvis/
         ├── monitor.py       # Daemon de monitoramento contínuo em background e self-health
         ├── security_store.py # Persistência SQLite de permissões temporárias (Timed Approval)
         ├── app_launcher.py  # Executor controlado por whitelist, denylist fixa, UWP e Timed Approval
-        └── web_tools.py     # Pesquisa web em tempo real e leitura limpa de páginas com anti-SSRF
+        ├── web_tools.py     # Pesquisa web em tempo real e leitura limpa de páginas com anti-SSRF
+        └── smart_home.py    # Integração residencial whitelist-only via Home Assistant REST & MQTT
 ```
 
 ---
@@ -172,6 +176,10 @@ TIMED_APPROVAL_TTL_MINUTES=30
 JARVIS_API_TOKEN=gere_um_token_secreto_aqui
 JARVIS_API_HOST=127.0.0.1
 JARVIS_API_PORT=8000
+HA_URL=[http://homeassistant.local:8123](http://homeassistant.local:8123)
+HA_TOKEN=seu_token_longa_duracao_ha_aqui
+MQTT_BROKER=
+MQTT_PORT=1883
 ```
 
 ### 4. Execução
@@ -186,7 +194,7 @@ python -m src.api.server
 # Testar e comparar perfis vocais no terminal
 python -m src.voice.speaker --audition
 
-# Executar a suíte de testes automatizados (81 testes unitários)
+# Executar a suíte de testes automatizados (87 testes unitários)
 python -m pytest
 ```
 
@@ -206,7 +214,7 @@ python -m pytest
 * [x] **v2.0 — Pilar 1:** Permissões dinâmicas com consentimento temporário (*Timed Approval* via `sqlite3`, suporte UWP/Store e *denylist* fixa).
 * [x] **v2.0 — Pilar 2:** Conectividade web em tempo real e leitura limpa de páginas a custo zero (`src/tools/web_tools.py`).
 * [x] **v2.0 — Pilar 3:** API desacoplada (`FastAPI`) + acesso remoto criptografado (`Tailscale` + `PWA`).
-* [ ] **v2.0 — Pilar 4:** Integração residencial (`Home Assistant` & `MQTT` em `src/tools/smart_home.py`).
+* [x] **v2.0 — Pilar 4:** Integração residencial (`Home Assistant` & `MQTT` em `src/tools/smart_home.py`).
 
 ---
 
