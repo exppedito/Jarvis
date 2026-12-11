@@ -78,3 +78,8 @@ def test_execute_tool_handles_unknown_and_exceptions(monkeypatch):
     failed = execute_tool("boom_tool")
     assert failed["status"] == "error"
     assert "falha simulada" in failed["details"]
+
+
+def test_execute_tool_ignores_empty_argument_keys():
+    res = execute_tool("list_allowed_applications", {"": {}, "   ": ""})
+    assert res["status"] == "ok"

@@ -141,7 +141,11 @@ def execute_tool(name: str, args: dict | None = None) -> dict:
     if name not in TOOL_EXECUTORS:
         return {"status": "error", "details": f"Ferramenta '{name}' não registrada."}
 
-    safe_args = args or {}
+    safe_args = {
+        k.strip(): v
+        for k, v in (args or {}).items()
+        if isinstance(k, str) and k.strip()
+    }
     try:
         return TOOL_EXECUTORS[name](**safe_args)
     except Exception as e:
