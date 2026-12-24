@@ -42,6 +42,54 @@ class ApprovalDecisionRequest(BaseModel):
     approved: bool
 
 
+class AuthRateLimiter:
+    """Limita tentativas repetidas de autenticação inválida por IP usando janela deslizante."""
+
+    def __init__(
+        self,
+        max_failures: int = 8,
+        window_seconds: float = 60.0,
+        lockout_seconds: float = 300.0,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.window_seconds = float(window_seconds)
+        self.lockout_seconds = float(lockout_seconds)
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def get_retry_after(self, client_id: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            until = self._locked_until.get(client_id, 0.0)
+            if until > now:
+                return max(1, int(until - now) + 1)
+            self._locked_until.pop(client_id, None)
+            return 0
+
+    def record_failure(self, client_id: str) -> int:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            recent = [ts for ts in self._failures.get(client_id, []) if ts > cutoff]
+            recent.append(now)
+            if len(recent) >= self.max_failures:
+                self._failures.pop(client_id, None)
+                self._locked_until[client_id] = now + self.lockout_seconds
+                return max(1, int(self.lockout_seconds))
+            self._failures[client_id] = recent
+            if len(self._failures) > 500:
+                stale_keys = [k for k, v in self._failures.items() if not v or v[-1] <= cutoff]
+                for key in stale_keys:
+                    self._failures.pop(key, None)
+            return 0
+
+    def record_success(self, client_id: str) -> None:
+        with self._lock:
+            self._failures.pop(client_id, None)
+            self._locked_until.pop(client_id, None)
+
+
 class RemoteApprovalManager:
     """Gerencia solicitações humanas de Timed Approval fora do controle do LLM para clientes remotos."""
 
@@ -118,20 +166,57 @@ def _get_configured_api_token() -> str:
 
 
 def _verify_bearer_token(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_BEARER_SCHEME),
 ) -> str:
+    client_ip = request.client.host if request.client else "unknown"
+    limiter: AuthRateLimiter | None = getattr(request.app.state, "auth_limiter", None)
+
+    if limiter:
+        retry_after = limiter.get_retry_after(client_ip)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Muitas tentativas inválidas. Aguarde antes de tentar novamente.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     expected_token = _get_configured_api_token()
+
     if credentials is None or credentials.scheme.lower() != "bearer":
+        if limiter:
+            lock_for = limiter.record_failure(client_ip)
+            if lock_for > 0:
+                logger.warning("IP bloqueado temporariamente por ausência repetida de token (ip=%s, %ds).", client_ip, lock_for)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Muitas tentativas inválidas. Aguarde antes de tentar novamente.",
+                    headers={"Retry-After": str(lock_for)},
+                )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de autenticação ausente.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
     if not hmac.compare_digest(credentials.credentials, expected_token):
+        if limiter:
+            lock_for = limiter.record_failure(client_ip)
+            if lock_for > 0:
+                logger.warning("IP bloqueado temporariamente por falhas repetidas de token (ip=%s, %ds).", client_ip, lock_for)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Muitas tentativas inválidas. Aguarde antes de tentar novamente.",
+                    headers={"Retry-After": str(lock_for)},
+                )
+        logger.warning("Tentativa de autenticação com token inválido (ip=%s).", client_ip)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Token de autenticação inválido.",
         )
+
+    if limiter:
+        limiter.record_success(client_ip)
     return credentials.credentials
 
 
@@ -143,19 +228,35 @@ def _resolve_api_memory_store(request: Request) -> MemoryStore:
     return get_memory_store()
 
 
-def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0) -> FastAPI:
-    """Cria a aplicação FastAPI desacoplada com autenticação Bearer, memória e fila remota de aprovação."""
+def create_app(
+    brain: JarvisBrain | None = None,
+    approval_timeout: float = 60.0,
+    auth_max_failures: int = 8,
+    auth_window_seconds: float = 60.0,
+    auth_lockout_seconds: float = 300.0,
+) -> FastAPI:
+    """Cria a aplicação FastAPI desacoplada com autenticação Bearer endurecida, memória e fila remota."""
     approval_manager = RemoteApprovalManager(timeout_seconds=approval_timeout)
+    auth_limiter = AuthRateLimiter(
+        max_failures=auth_max_failures,
+        window_seconds=auth_window_seconds,
+        lockout_seconds=auth_lockout_seconds,
+    )
     brain_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        _get_configured_api_token()
+        token = _get_configured_api_token()
+        if len(token) < 32:
+            logger.warning(
+                "JARVIS_API_TOKEN possui menos de 32 caracteres; recomenda-se rotacionar para uma chave forte."
+            )
         owns_brain = brain is None
         active_brain = brain if brain is not None else JarvisBrain()
         app.state.brain = active_brain
         app.state.brain_lock = brain_lock
         app.state.approvals = approval_manager
+        app.state.auth_limiter = auth_limiter
         set_approval_handler(approval_manager.request_approval)
         brain_store = getattr(active_brain, "memory_store", None)
         if isinstance(brain_store, MemoryStore):
@@ -176,8 +277,20 @@ def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0)
         version="2.0.0",
         docs_url=None,
         redoc_url=None,
+        openapi_url=None,
         lifespan=lifespan,
     )
+    app.state.auth_limiter = auth_limiter
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     @app.get("/", include_in_schema=False)
     async def serve_pwa_index():
