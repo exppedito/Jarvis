@@ -21,6 +21,11 @@ from src.tools.smart_home import (
     list_smart_home_devices,
     control_smart_home_device,
 )
+from src.tools.memory_tools import (
+    remember_fact,
+    forget_fact,
+    search_memory,
+)
 
 # Lista de funções expostas ao modelo de linguagem
 AVAILABLE_TOOLS: list[Callable[..., dict]] = [
@@ -35,6 +40,9 @@ AVAILABLE_TOOLS: list[Callable[..., dict]] = [
     fetch_web_page,
     list_smart_home_devices,
     control_smart_home_device,
+    remember_fact,
+    forget_fact,
+    search_memory,
 ]
 
 # Mapa rápido para invocação segura pelo nome

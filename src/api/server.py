@@ -16,7 +16,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from src.brain.llm_client import JarvisBrain
+from src.brain.memory_store import MemoryStore
 from src.tools.app_launcher import set_approval_handler
+from src.tools.memory_tools import get_memory_store, set_memory_store
 from src.tools.monitor import get_jarvis_health, stop_background_monitor
 from src.utils.logger import get_logger
 
@@ -133,8 +135,16 @@ def _verify_bearer_token(
     return credentials.credentials
 
 
+def _resolve_api_memory_store(request: Request) -> MemoryStore:
+    active_brain = getattr(request.app.state, "brain", None)
+    store = getattr(active_brain, "memory_store", None)
+    if isinstance(store, MemoryStore):
+        return store
+    return get_memory_store()
+
+
 def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0) -> FastAPI:
-    """Cria a aplicação FastAPI desacoplada com autenticação Bearer e fila remota de aprovação."""
+    """Cria a aplicação FastAPI desacoplada com autenticação Bearer, memória e fila remota de aprovação."""
     approval_manager = RemoteApprovalManager(timeout_seconds=approval_timeout)
     brain_lock = asyncio.Lock()
 
@@ -147,11 +157,15 @@ def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0)
         app.state.brain_lock = brain_lock
         app.state.approvals = approval_manager
         set_approval_handler(approval_manager.request_approval)
+        brain_store = getattr(active_brain, "memory_store", None)
+        if isinstance(brain_store, MemoryStore):
+            set_memory_store(brain_store)
         logger.info("Servidor FastAPI do J.A.R.V.I.S. iniciado.")
         try:
             yield
         finally:
             set_approval_handler(None)
+            set_memory_store(None)
             stop_background_monitor()
             if owns_brain and active_brain is not None:
                 active_brain.close()
@@ -219,8 +233,57 @@ def create_app(brain: JarvisBrain | None = None, approval_timeout: float = 60.0)
         active_brain: JarvisBrain = request.app.state.brain
         lock: asyncio.Lock = request.app.state.brain_lock
         async with lock:
-            await asyncio.to_thread(active_brain.reset_memory)
-        return {"status": "ok", "message": "Memória de curto prazo reiniciada."}
+            result = await asyncio.to_thread(active_brain.reset_memory)
+        body: dict[str, Any] = {"status": "ok", "message": "Memória de curto prazo reiniciada."}
+        if isinstance(result, dict):
+            body["archived"] = bool(result.get("archived", False))
+            if result.get("summary"):
+                body["summary_title"] = result["summary"]["title"]
+        return body
+
+    @app.get("/api/memory")
+    async def api_get_memory(request: Request, _token: str = Depends(_verify_bearer_token)):
+        store = _resolve_api_memory_store(request)
+        facts = await asyncio.to_thread(store.list_facts, 100)
+        summaries = await asyncio.to_thread(store.list_summaries, 50)
+        active_session = await asyncio.to_thread(store.get_latest_active_session)
+        return {
+            "facts": facts,
+            "summaries": summaries,
+            "active_session": active_session,
+        }
+
+    @app.delete("/api/memory/facts/{key}")
+    async def api_delete_fact(
+        key: str,
+        request: Request,
+        _token: str = Depends(_verify_bearer_token),
+    ):
+        store = _resolve_api_memory_store(request)
+        deleted = await asyncio.to_thread(store.delete_fact, key)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Fato não encontrado.")
+        active_brain = request.app.state.brain
+        if hasattr(active_brain, "_refresh_system_prompt") and callable(active_brain._refresh_system_prompt):
+            async with request.app.state.brain_lock:
+                await asyncio.to_thread(active_brain._refresh_system_prompt)
+        return {"status": "ok", "deleted_key": key}
+
+    @app.delete("/api/memory/summaries/{summary_id}")
+    async def api_delete_summary(
+        summary_id: int,
+        request: Request,
+        _token: str = Depends(_verify_bearer_token),
+    ):
+        store = _resolve_api_memory_store(request)
+        deleted = await asyncio.to_thread(store.delete_summary, summary_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Página de resumo não encontrada.")
+        active_brain = request.app.state.brain
+        if hasattr(active_brain, "_refresh_system_prompt") and callable(active_brain._refresh_system_prompt):
+            async with request.app.state.brain_lock:
+                await asyncio.to_thread(active_brain._refresh_system_prompt)
+        return {"status": "ok", "deleted_summary_id": summary_id}
 
     @app.get("/api/approvals")
     async def api_list_approvals(request: Request, _token: str = Depends(_verify_bearer_token)):
